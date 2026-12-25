@@ -268,6 +268,13 @@ def test_color_reads_back_as_it_was_set(rgb):
     assert read_light(bridge)["rgb"] == pytest.approx(rgb, abs=2)
 
 
+@pytest.mark.parametrize("rgb, xy", [
+    ([255, 0, 0], (0.73, 0.27)), ([0, 255, 0], (0.12, 0.83)), ([0, 0, 255], (0.16, 0.02)),
+    ([255, 255, 255], (0.32, 0.33))])
+def test_colors_land_in_the_right_part_of_the_xy_diagram(rgb, xy):
+    assert hue_lib.rgb_to_xy(*rgb) == pytest.approx(xy, abs=0.02)
+
+
 def test_only_the_active_color_setting_is_shown():
     bridge = FakeBridge()
     set_light(bridge, temperature=2700)

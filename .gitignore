@@ -1,14 +1,15 @@
-# Python-generated files
+# Python
 __pycache__/
 *.py[oc]
+*.egg-info
 build/
 dist/
-wheels/
-*.egg-info
+.venv/
 
-# Virtual environments
-.venv
-.vscode/mcp.json
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
 
-# Local tests
-tests/
+# Editors
+.vscode/

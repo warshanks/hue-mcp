@@ -1,371 +1,154 @@
-# Philips Hue MCP Server
+# hue-mcp
 
-[![Python Version](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![MCP](https://img.shields.io/badge/MCP-Compatible-green.svg)](https://modelcontextprotocol.io)
+Control your Philips Hue lights by talking to Claude, or any other AI assistant that supports
+[MCP](https://modelcontextprotocol.io).
 
-A powerful Model Context Protocol (MCP) interface for controlling Philips Hue smart lighting systems. Enable AI assistants like Claude to control your lights using natural language.
+> "Dim the bedroom to 30% and make it warm."
+>
+> "Put the lightstrip on the candle effect."
+>
+> "Set the living room to Arctic aurora."
+>
+> "Which light is number 4? Flash it for me."
 
-Now supports **multiple homes/bridges** with automatic subnet detection!
-
-## Table of Contents
-
-- [Philips Hue MCP Server](#philips-hue-mcp-server)
-  - [Table of Contents](#table-of-contents)
-  - [Overview](#overview)
-  - [Features](#features)
-  - [Quick Start](#quick-start)
-  - [Setup](#setup)
-    - [Prerequisites](#prerequisites)
-    - [Installation](#installation)
-    - [First Run](#first-run)
-  - [Using with Claude](#using-with-claude)
-    - [Install in Claude Desktop](#install-in-claude-desktop)
-    - [Manual Configuration](#manual-configuration)
-    - [Test with MCP Inspector](#test-with-mcp-inspector)
-  - [API Reference](#api-reference)
-    - [Tools](#tools)
-    - [Prompts](#prompts)
-  - [Examples](#examples)
-    - [Controlling Single Lights](#controlling-single-lights)
-    - [Working with Groups](#working-with-groups)
-    - [Applying Scenes](#applying-scenes)
-  - [Advanced Options](#advanced-options)
-    - [Multi-Bridge Support](#multi-bridge-support)
-    - [Command Line Arguments](#command-line-arguments)
-    - [Development Mode](#development-mode)
-  - [Troubleshooting](#troubleshooting)
-  - [How It Works](#how-it-works)
-  - [Contributing](#contributing)
-    - [Project Structure](#project-structure)
-    - [Development](#development)
-  - [License](#license)
-
-## Overview
-
-This server leverages the Model Context Protocol (MCP) to provide a seamless integration between AI assistants like Claude and your Philips Hue lighting system. With it, you can control your smart lights using natural language, access detailed lighting information, and create advanced lighting setups through a standardized AI-friendly interface.
-
-## Features
-
-- **Complete Light Control**: Turn on/off, adjust brightness, change colors, set color temperature
-- **Comprehensive Group Management**: Control multiple lights together, create custom groups
-- **Scene Handling**: Apply the scenes saved in the Hue app by name
-- **Special Effects**: Discover and apply the dynamic effects each light supports, such as candle, fire, sparkle, and color loop
-- **Multi-Home Support**: Automatically detects network changes and switches to the appropriate Hue Bridge configuration
-- **Natural Language Control**: Specialized prompts for lighting control through conversation
-- **Secure Local Integration**: Connects directly to your Hue bridge on your local network
-
-## Quick Start
-
-```bash
-# Install dependencies using uv (recommended)
-uv sync
-
-
-# Install in Claude Desktop
-uv run mcp install hue_server.py --name "Philips Hue"
-```
-
-Then in Claude, start with: "I'd like to control my Philips Hue lights. Can you show me which lights I have available?"
+It gives the assistant seven tools and keeps their descriptions and results short, because those
+take up space in every conversation. It talks to your bridge over your own network, so there's no
+Hue account to link.
 
 ## Setup
 
-### Prerequisites
+You need a Hue bridge on the same network as your computer, and
+[uv](https://docs.astral.sh/uv/getting-started/installation/).
 
-- Python 3.10 or higher
-- [uv](https://docs.astral.sh/uv/) package manager (recommended)
-- A Philips Hue bridge on your local network
-- Philips Hue lights paired with your bridge
+### 1. Pair with your bridge
 
-### Installation
-
-**Using uv (recommended):**
+Run this in a terminal, then press the round button on top of the bridge within 30 seconds:
 
 ```bash
-# Clone the repository
-git clone https://github.com/warshanks/hue-mcp.git
-cd hue-mcp
-
-# Install dependencies and create virtual environment automatically
-uv sync
-
-# Activate the virtual environment (optional, uv run handles this automatically)
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+uvx --from git+https://github.com/warshanks/hue-mcp hue-mcp
 ```
 
-**Using pip:**
+When it says `Connected to bridge`, press Ctrl+C. You only need to do this once per bridge.
+
+### 2. Add it to your assistant
+
+**Claude Code**
 
 ```bash
-# Clone the repository
-git clone https://github.com/warshanks/hue-mcp.git
-cd hue-mcp
-
-# Create and activate a virtual environment
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-
-# Install dependencies
-pip install -e ".[dev]"
+claude mcp add hue -- uvx --from git+https://github.com/warshanks/hue-mcp hue-mcp
 ```
 
-### First Run
+**Claude Desktop and most other apps** take a config like this one. In Claude Desktop it's under
+Settings > Developer > Edit Config.
 
-1. Run the server locally to satisfy the bridge link requirement:
-
-```bash
-uv run python hue_server.py
-```
-
-2. When prompted, press the link button on your Hue bridge to authorize the connection
-3. Your connection details will be saved in `~/.hue-mcp/config.json` for future use. The server supports multiple bridges and will automatically select the correct one based on your network subnet.
-
-## Using with Claude
-
-### Install in Claude Desktop
-
-The easiest way to use this server with Claude Desktop:
-
-```bash
-# Install with default name
-uv run mcp install hue_server.py
-
-# Or with custom name
-uv run mcp install hue_server.py --name "Philips Hue Controller"
-
-# With environment variables if needed
-uv run mcp install hue_server.py --name "Hue" -v DEBUG=1
-```
-
-### Manual Configuration
-
-Alternatively, you can manually configure Claude Desktop by editing the configuration file:
-
-**macOS:** `~/Library/Application Support/Claude/claude_desktop_config.json`
-
-**Windows:** `%APPDATA%\Claude\claude_desktop_config.json`
-
-Add the following configuration:
-
-**macOS:**
 ```json
 {
   "mcpServers": {
     "hue": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "/Users/username/Projects/hue-mcp",
-        "run",
-        "hue_server.py"
-      ]
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/warshanks/hue-mcp", "hue-mcp"]
     }
   }
 }
 ```
 
-**Windows:**
-```json
-{
-  "mcpServers": {
-    "hue": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "c:\\Users\\username\\Projects\\hue-mcp",
-        "run",
-        "hue_server.py"
-      ]
-    }
-  }
-}
-```
+Restart the app afterwards. If it can't find `uvx`, use the full path that `which uvx` prints.
 
-Replace `/Users/username/Projects/hue-mcp` (macOS) or `c:\\Users\\username\\Projects\\hue-mcp` (Windows) with the actual path to your cloned repository. The `--directory` flag ensures `uv` runs in the correct project directory and can find the dependencies defined in `pyproject.toml`.
+To update later, run the command from step 1 with `uvx --refresh`.
 
-After updating the configuration, restart Claude Desktop for the changes to take effect.
+## Tools
 
+| Tool | What it does |
+|------|--------------|
+| `get_lights` | Lists every light and group, with each light's state and the effects it supports |
+| `set_light` | Changes a light: on/off, brightness, white temperature, color, effect |
+| `set_group` | Changes a room, zone or other group: on/off, brightness, white temperature, color |
+| `get_scenes` | Lists the scenes saved for each group |
+| `set_scene` | Applies one of a group's scenes by name |
+| `create_group` | Saves a new group of lights on the bridge |
+| `alert_light` | Flashes a light so you can tell which one it is |
 
+There are also two prompts, `control_lights` and `create_mood`, for apps that support them.
 
-## API Reference
+Some behavior worth knowing:
 
-### Tools
+- Brightness is 1-100%, white temperature is 2000-6500 K, and colors are RGB. Lights report their
+  state in the same units.
+- Changing a group leaves lights that are off alone, unless the whole group is off.
+- Group 0 is every light in the home.
+- Effects depend on the light. A recent color light offers candle, fire, prism, sparkle, opal,
+  glisten and colorloop. All but colorloop need a bridge with the v2 API, which the original round
+  bridge doesn't have.
+- Scenes that apps created for their own use are hidden.
 
-| Tool | Description |
-|------|-------------|
-| `get_lights` | List all lights and groups, with each light's state and the effects it supports |
-| `set_light` | Change a light: on/off, brightness (1-100%), color temperature (2000-6500K), RGB color, effect |
-| `set_group` | Change a group the same way, except effects; group 0 is every light |
-| `get_scenes` | List the scene names saved for each group |
-| `set_scene` | Apply one of a group's scenes by name |
-| `create_group` | Create a new light group |
-| `alert_light` | Make a light flash briefly |
+## REST server
 
-`hue_api.py` offers the same tools as REST endpoints; see `/docs` on that server.
-
-### Prompts
-
-| Prompt | Description |
-|--------|-------------|
-| `control_lights` | Natural language light control |
-| `create_mood` | Setup mood lighting for activities |
-| `light_schedule` | Learn about scheduling options |
-
-## Examples
-
-### Controlling Single Lights
-
-```python
-# Turn on a light
-set_light(1, on=True)
-
-# Set a light to 50% warm white
-set_light(1, brightness=50, temperature=2700)
-
-# Change a light color to purple
-set_light(1, rgb=[128, 0, 128])
-
-# Start a candle effect, then stop it
-set_light(1, effect="candle")
-set_light(1, effect="none")
-```
-
-### Working with Groups
-
-```python
-# Turn off all lights in living room (group 2)
-set_group(2, on=False)
-
-# Dim every light in the home
-set_group(0, brightness=10)
-
-# Create a new group
-create_group("Bedroom", [3, 4, 5])
-```
-
-### Applying Scenes
-
-```python
-set_scene(2, "Relax")
-```
-
-## Advanced Options
-
-### Multi-Bridge Support
-
-This server handles multiple locations/bridges automatically.
-
-1.  **Detection**: The server checks your local network IP and determines your subnet (e.g., `192.168.1`).
-2.  **Selection**: It looks through `~/.hue-mcp/config.json` for a known bridge on that same subnet.
-3.  **Connection**:
-    *   If a matching bridge is found, it connects using the stored credentials.
-    *   If no match is found, it attempts to discover a bridge on the current network.
-    *   If a new bridge is discovered and linked, it is appended to the configuration.
-
-This allows you to take your laptop between home, office, or other locations with Hue bridges without needing to manually reconfigure the server each time.
-
-### Command Line Arguments
-
-The server supports the following command line arguments when run directly:
+The same tools are available as a REST API, for clients such as Open WebUI that use OpenAPI tool
+servers:
 
 ```bash
-# Run with stdio transport (default, for MCP clients)
-python hue_server.py
-
-# Run with custom host and port (HTTP/SSE mode)
-python hue_server.py --sse --host 0.0.0.0 --port 8888
-
-# Enable debug logging
-python hue_server.py --log-level debug
-
-# Show all available options
-python hue_server.py --help
+uvx --from git+https://github.com/warshanks/hue-mcp hue-mcp-api
 ```
 
-| Argument | Description | Default |
-|----------|-------------|---------|
-| `--host` | Host to bind the server to (SSE mode only) | `127.0.0.1` |
-| `--port` | Port to run the server on (SSE mode only) | `8080` |
-| `--log-level` | Logging level (debug, info, warning, error, critical) | `info` |
-| `--sse` | Run server using SSE transport instead of stdio | `False` |
+It listens on port 8000, with interactive docs at `/docs`. Use `--port` to change the port.
 
-### Development Mode
+> [!WARNING]
+> There is no password, and by default anyone on your network can use it. Add `--host 127.0.0.1` to
+> accept connections only from the same computer.
 
-When developing or testing:
+The MCP server can also run over HTTP instead of stdio, with `hue-mcp --sse`. It listens on
+`127.0.0.1:8080` unless you pass `--host` or `--port`.
 
-```bash
+## More than one home
 
-# Or run directly with uv (stdio is default)
-uv run python hue_server.py --log-level debug
-```
+Pair with each bridge once. The server remembers them all in `~/.hue-mcp/config.json` and picks the
+one on the network you're currently on. That file holds the keys to your bridges, so don't share it.
 
 ## Troubleshooting
 
-- **Bridge not found**: If automatic discovery doesn't work, you have two options:
-  1. Set the `BRIDGE_IP_OVERRIDE` variable in `hue_lib.py` to your bridge's IP address, e.g. `"192.168.1.100"`.
-  2. Manually create a config file in `~/.hue-mcp/config.json` with the following list format:
-     ```json
-     {
-       "bridges": [
-         {
-           "bridge_ip": "192.168.1.100",
-           "username": "your-bridge-username"
-         }
-       ]
-     }
-     ```
+**"No route to host" on a Mac.** The app that starts the server isn't allowed to reach your network.
+Turn it on in System Settings > Privacy & Security > Local Network.
 
-- **Connection issues**: Delete `~/.hue-mcp/config.json` and restart the server to trigger a fresh discovery and authentication process.
-- **New light not found**: Ask for the list of lights. Reading it picks up lights added since the server started.
-- **Groups or scenes not showing up**: Restart the bridge and server to sync all data.
+**The bridge isn't found.** The server looks bridges up through Philips' discovery service
+(`discovery.meethue.com`), which sometimes comes back empty. Find the address in the Hue app's bridge
+settings, put it in `~/.hue-mcp/config.json`, and pair again:
 
-## How It Works
-
-This server connects to your Philips Hue bridge using the `phue` Python library and exposes functionality through the Model Context Protocol. When an AI like Claude connects:
-
-1. The server identifies the correct bridge for your current network.
-2. It authenticates using stored credentials (or asks you to press the Link Button on the bridge).
-3. It exposes tools that Claude can use to read and control your lights.
-4. It offers prompts that help Claude understand how to interact with your lights.
-
-All communication with your Hue system happens locally within your network for security and privacy.
-
-## Contributing
-
-We are passionate about supporting contributors of all levels of experience and would love to see you get involved in the project. See the [contributing guide](CONTRIBUTING.md) to get started.
-
-### Project Structure
-
-```
-hue-mcp/
-├── hue_server.py       # MCP server
-├── hue_api.py          # OpenAPI (REST) server with the same features
-├── hue_lib.py          # Bridge connection and light control shared by both
-├── pyproject.toml      # Project configuration and dependencies
-├── README.md           # This file
-├── CONTRIBUTING.md     # Contribution guidelines
-├── CHANGELOG.md        # Version history
-├── LICENSE             # MIT License
-├── tests/              # Test suite
-└── .venv/              # Virtual environment (created during setup)
+```json
+{ "bridges": [{ "bridge_ip": "192.168.1.100" }] }
 ```
 
-### Development
+**It stopped connecting after working before.** The bridge's address has probably changed. Update
+`bridge_ip` in the same file and leave the rest as it is. Reserving an address for the bridge in your
+router's settings stops it from happening again.
+
+## Development
 
 ```bash
-# Install development dependencies
-uv sync
+git clone https://github.com/warshanks/hue-mcp.git
+cd hue-mcp
+uv run hue_server.py    # run your copy
 
-# Run tests
 uv run pytest
-
-# Format code
-uv run ruff check --fix hue_server.py
-
-# Type check
-uv run mypy hue_server.py
-
+uv run ruff check
+uv run mypy
 ```
 
-## License
+| File | Contents |
+|------|----------|
+| `hue_lib.py` | Bridge connection and the tools themselves |
+| `hue_server.py` | MCP server |
+| `hue_api.py` | REST server |
 
-This project is available under the MIT license. See [LICENSE](LICENSE) for details.
+The docstrings of the `*_impl` functions in `hue_lib.py` are the descriptions the model sees, in both
+servers. The tests use a simulated bridge, so they never touch your lights.
+
+It has been used with a second-generation bridge (BSB002) and a Lightstrip Plus (LST002). Other
+models should work, but haven't been tried.
+
+## Credits
+
+This began as a fork of [ThomasRohde/hue-mcp](https://github.com/ThomasRohde/hue-mcp) by Thomas Rohde,
+with stdio support by Thomas Llobregat, and has since been mostly rewritten. It uses
+[phue](https://github.com/studioimaginaire/phue) to talk to the bridge.
+
+[MIT license](LICENSE). Not affiliated with Philips or Signify.

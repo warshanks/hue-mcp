@@ -1,21 +1,17 @@
-"""
-Philips Hue Controller MCP Server
+"""MCP server for Philips Hue lights. The tools themselves live in hue_lib.py."""
 
-A Model Context Protocol (MCP) server that provides a comprehensive interface to control
-Philips Hue smart lighting systems. This server enables AI assistants like Claude to
-interact with your Hue lights using natural language.
-
-See hue_lib.py for core logic.
-"""
-
+import argparse
 import json
 import logging
 import sys
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from inspect import getdoc
+from typing import Any, cast
 
-from mcp.server.fastmcp import Context, FastMCP
 import uvicorn
+from mcp.server.fastmcp import Context, FastMCP
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 import hue_lib
@@ -28,7 +24,7 @@ logger = logging.getLogger("hue-mcp")
 # --- Server Context Setup ---
 
 @asynccontextmanager
-async def hue_lifespan(server: FastMCP):
+async def hue_lifespan(server: FastMCP) -> AsyncIterator[hue_lib.HueContext]:
     """Manage connection to Hue Bridge.
 
     Fail fast and loudly. Starting degraded and retrying on first use would defer the
@@ -52,18 +48,20 @@ mcp = FastMCP(
 
 # --- Utility Functions ---
 
-def get_bridge_ctx(ctx: Context) -> tuple[hue_lib.Bridge, dict]:
-    """Get the Hue bridge and light info from the request context."""
-    hue_ctx: hue_lib.HueContext = ctx.request_context.lifespan_context
+def get_hue_ctx(ctx: Context) -> hue_lib.HueContext:
+    return cast(hue_lib.HueContext, ctx.request_context.lifespan_context)
+
+def get_bridge_ctx(ctx: Context) -> tuple[hue_lib.Bridge, dict[str, Any]]:
+    hue_ctx = get_hue_ctx(ctx)
     return hue_ctx.bridge, hue_ctx.light_info
 
-def get_live_info(ctx: Context) -> dict:
+def get_live_info(ctx: Context) -> dict[str, Any]:
     """Re-read the lights so reads reflect changes made by the Hue app, switches, etc."""
-    hue_ctx: hue_lib.HueContext = ctx.request_context.lifespan_context
+    hue_ctx = get_hue_ctx(ctx)
     hue_ctx.light_info = hue_lib.fetch_light_info(hue_ctx.bridge)
     return hue_ctx.light_info
 
-def to_text(result: dict | str) -> str:
+def to_text(result: dict[str, Any] | str) -> str:
     """Format a result compactly, since the model pays for every character."""
     if isinstance(result, str):
         return result
@@ -147,74 +145,43 @@ Consider:
 After implementing, summarize what you've done and ask if I'd like to make adjustments.
 """
 
-@mcp.prompt()
-def light_schedule() -> str:
-    return """
-I'd like to understand how to set up scheduled lighting with my Philips Hue system.
-Please explain the options available for scheduling automatic lighting changes,
-including:
-
-- Whether scheduling is handled through the Hue app rather than this interface
-- The types of schedules I can create (time-based, sunrise/sunset, etc.)
-- How to create routines or scenes that can be scheduled
-- Any limitations I should be aware of
-
-After explaining the scheduling capabilities, suggest some useful lighting schedules
-for typical home use.
-"""
-
 # --- Main Function ---
 
-if __name__ == "__main__":
-    import argparse
-    import uvicorn
-
-    parser = argparse.ArgumentParser(description="Philips Hue MCP Server")
-    parser.add_argument("--port", type=int, default=8080, help="Port to run the server on")
-    parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to bind the server to")
-    parser.add_argument("--log-level", type=str, default="info",
-                        choices=["debug", "info", "warning", "error", "critical"],
-                        help="Logging level")
-    parser.add_argument("--sse", action="store_true",
-                        help="Run server using SSE transport instead of stdio (default: stdio)")
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Philips Hue MCP server")
+    parser.add_argument("--sse", action="store_true", help="serve over HTTP (SSE) instead of stdio")
+    parser.add_argument("--host", default="127.0.0.1", help="address to listen on with --sse")
+    parser.add_argument("--port", type=int, default=8080, help="port to listen on with --sse")
+    parser.add_argument("--log-level", default="info",
+                        choices=["debug", "info", "warning", "error", "critical"])
     args = parser.parse_args()
 
-    # Set up logging level
-    log_level = getattr(logging, args.log_level.upper())
-    logging.getLogger("hue-mcp").setLevel(log_level)
-    logging.getLogger("hue-lib").setLevel(log_level)
+    for name in ("hue-mcp", "hue-lib"):
+        logging.getLogger(name).setLevel(args.log_level.upper())
 
     if args.sse:
-        print(f"Starting Philips Hue MCP Server on {args.host}:{args.port}")
-        print("Press Ctrl+C to stop the server")
-
-        # Get the underlying Starlette app
         app = mcp.sse_app()
 
-        async def handle_probe(request):
+        async def handle_probe(request: Request) -> JSONResponse:
             return JSONResponse({"status": "ok", "message": "MCP Server Running"})
 
-        # Allow POST checks on the SSE endpoint and root
+        # Some clients check these with a POST before connecting.
         app.add_route("/sse", handle_probe, methods=["POST"])
         app.add_route("/", handle_probe, methods=["POST", "GET"])
+        # The SDK never finishes a session whose client has gone, so don't wait for it forever.
+        uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level,
+                    timeout_graceful_shutdown=3)
+        return
 
-        uvicorn.run(
-            app,
-            host=args.host,
-            port=args.port,
-            log_level=args.log_level
-        )
-    else:
-        # stdout carries the MCP protocol in this mode, so keep messages off it.
-        print("Starting Philips Hue MCP Server in stdio mode", file=sys.stderr)
-        print("Press Ctrl+C to stop the server", file=sys.stderr)
+    # stdout carries the MCP protocol in this mode, so keep messages off it.
+    print("Starting Philips Hue MCP server in stdio mode. Press Ctrl+C to stop.", file=sys.stderr)
+    try:
+        mcp.run(transport="stdio")
+    except KeyboardInterrupt:
+        print("\nServer stopped.", file=sys.stderr)
+    except Exception as e:
+        logger.error(f"Server error: {e}")
+        sys.exit(1)
 
-        try:
-            mcp.run(transport='stdio')
-        except KeyboardInterrupt:
-            print("\nServer stopped.", file=sys.stderr)
-            logging.shutdown()
-            sys.exit(0)
-        except Exception as e:
-            logger.error(f"Server error: {e}")
-            sys.exit(1)
+if __name__ == "__main__":
+    main()

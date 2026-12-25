@@ -1,4 +1,5 @@
 
+import asyncio
 import functools
 import http.client
 import json
@@ -6,12 +7,11 @@ import logging
 import os
 import socket
 import ssl
-import asyncio
 import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ParamSpec, TypeVar
 
 from phue import Bridge, PhueException, PhueRegistrationException
 
@@ -26,6 +26,9 @@ logging.basicConfig(level=logging.INFO,
 logger = logging.getLogger("hue-lib")
 # phue logs the bridge's app key at INFO every time it connects.
 logging.getLogger("phue").setLevel(logging.WARNING)
+
+P = ParamSpec("P")
+T = TypeVar("T")
 
 @dataclass
 class HueContext:
@@ -75,13 +78,11 @@ def discover_bridge_ip() -> str | None:
 
 def rgb_to_xy(r: int, g: int, b: int) -> list[float]:
     """Convert RGB color values to XY color space."""
-    r, g, b = r / 255.0, g / 255.0, b / 255.0
-    r = pow((r + 0.055) / 1.055, 2.4) if r > 0.04045 else r / 12.92
-    g = pow((g + 0.055) / 1.055, 2.4) if g > 0.04045 else g / 12.92
-    b = pow((b + 0.055) / 1.055, 2.4) if b > 0.04045 else b / 12.92
-    X = r * 0.649926 + g * 0.103455 + b * 0.197109
-    Y = r * 0.234327 + g * 0.743075 + b * 0.022598
-    Z = r * 0.000000 + g * 0.053077 + b * 1.035763
+    red, green, blue = (((c / 255 + 0.055) / 1.055) ** 2.4 if c / 255 > 0.04045 else c / 255 / 12.92
+                        for c in (r, g, b))
+    X = red * 0.649926 + green * 0.103455 + blue * 0.197109
+    Y = red * 0.234327 + green * 0.743075 + blue * 0.022598
+    Z = green * 0.053077 + blue * 1.035763
     sum_XYZ = X + Y + Z
     if sum_XYZ == 0:
         return [0.0, 0.0]
@@ -279,10 +280,10 @@ def check_v1_response(responses: list[list[dict[str, Any]]]) -> None:
     if errors:
         raise RuntimeError("; ".join(errors))
 
-def reports_errors(func: Callable[..., Any]) -> Callable[..., Any]:
+def reports_errors(func: Callable[P, T]) -> Callable[P, T | str]:
     """Turn invalid requests and bridge failures into the "Error: ..." strings that the tools return."""
     @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> T | str:
         try:
             return func(*args, **kwargs)
         except (ValueError, RuntimeError, OSError, http.client.HTTPException, PhueException) as e:
@@ -375,9 +376,9 @@ def connect_bridge(link_button_attempts: int = 10) -> tuple[Bridge, dict[str, An
     logger.info(f"Connecting to bridge at {bridge_ip}")
     attempts = max(1, link_button_attempts)
     for i in range(attempts):
-        bridge = Bridge(bridge_ip, username=bridge_username)
         try:
-            bridge.connect()
+            # Without a username, phue registers with the bridge right here.
+            bridge = Bridge(bridge_ip, username=bridge_username)
             break
         except PhueRegistrationException:
             logger.warning(f"Press link button on Hue Bridge! (Attempt {i+1}/{attempts})")
@@ -402,7 +403,9 @@ def connect_bridge(link_button_attempts: int = 10) -> tuple[Bridge, dict[str, An
         bridges.append(new_b)
     save_config(config)
 
-    return bridge, fetch_light_info(bridge)
+    info = fetch_light_info(bridge)
+    logger.info(f"Connected to bridge at {bridge.ip} with {len(info)} lights")
+    return bridge, info
 
 
 async def connect_to_bridge() -> HueContext:
@@ -478,7 +481,7 @@ def set_light_impl(bridge: Bridge, info: dict, light_id: int, on: bool | None = 
     if state:
         # One request, so "on" and the rest can't be split.
         check_v1_response(bridge.set_light(light_id, {"on": True, **state}))
-    if effect not in (None, "none"):
+    if effect is not None and effect != "none":
         apply_effect(bridge, light_id, effect, supported)
     return f"Light {light_id} ({light['name']}): {', '.join(changes)}."
 
@@ -514,7 +517,7 @@ def scenes_by_group(bridge: Bridge) -> dict[str, dict[str, str]]:
     return result
 
 @reports_errors
-def get_scenes_impl(bridge: Bridge) -> dict[str, Any] | str:
+def get_scenes_impl(bridge: Bridge) -> dict[str, Any]:
     """List the scene names saved for each group."""
     groups = bridge.get_group()
     return {gid: {"name": groups[gid]["name"] if gid in groups else "All lights", "scenes": list(scenes)}

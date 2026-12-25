@@ -155,21 +155,45 @@ class TestConnectBridge(ConfigDirTestCase):
         stored = {b["bridge_ip"]: b["username"] for b in hue_lib.load_config()["bridges"]}
         self.assertEqual(stored, {"10.9.9.9": "elsewhere", "192.168.1.50": "here"})
 
-    @patch("hue_lib.get_local_ip", return_value="192.168.1.5")
-    @patch("hue_lib.Bridge")
-    def test_unpaired_bridge_raises_after_bounded_attempts(self, mock_bridge_cls, _ip):
-        hue_lib.save_config({"bridges": [
-            {"bridge_ip": "192.168.1.50", "username": None},
-        ]})
-        bridge = self._bridge("192.168.1.50")
-        bridge.connect.side_effect = hue_lib.PhueRegistrationException(1, "link button not pressed")
-        mock_bridge_cls.return_value = bridge
 
+class TestPairing(ConfigDirTestCase):
+    """First-time pairing, run against the real phue with only its HTTP requests faked."""
+
+    def setUp(self):
+        super().setUp()
+        self.registrations = 0
+        self.button_pressed_on_attempt = None
+        # A bridge the user added by address only, so it has no username yet.
+        hue_lib.save_config({"bridges": [{"bridge_ip": "192.168.1.50"}]})
+        for patcher in (
+            patch.dict(os.environ, {"HOME": self._tmp.name}),  # phue keeps its own file there
+            patch("phue.Bridge.request", self._request),
+            patch("hue_lib.get_local_ip", return_value="192.168.1.5"),
+            patch("hue_lib.clip_v2_request", return_value=[]),
+            patch("hue_lib.time.sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _request(self, mode="GET", address=None, data=None):
+        if (mode, address) != ("POST", "/api"):
+            return {}
+        self.registrations += 1
+        if self.registrations == self.button_pressed_on_attempt:
+            return [{"success": {"username": "new-key"}}]
+        return [{"error": {"type": 101, "description": "link button not pressed"}}]
+
+    def test_waits_for_the_link_button_then_remembers_the_bridge(self):
+        self.button_pressed_on_attempt = 3
+        hue_lib.connect_bridge()
+        self.assertEqual(hue_lib.load_config(),
+                         {"bridges": [{"bridge_ip": "192.168.1.50", "username": "new-key"}]})
+
+    def test_gives_up_after_the_allowed_attempts(self):
         with self.assertRaises(RuntimeError) as cm:
-            hue_lib.connect_bridge(link_button_attempts=1)
-
+            hue_lib.connect_bridge(link_button_attempts=2)
         self.assertIn("link button", str(cm.exception))
-        self.assertEqual(bridge.connect.call_count, 1)
+        self.assertEqual(self.registrations, 2)
 
 
 if __name__ == "__main__":

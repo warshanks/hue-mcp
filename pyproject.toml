@@ -1,24 +1,18 @@
 [project]
 name = "hue-mcp"
-version = "0.3.0"
-description = "Model Context Protocol server for Philips Hue smart lighting control"
+version = "1.0.0"
+description = "Control Philips Hue lights from Claude and other AI assistants, over MCP or REST"
 readme = "README.md"
 authors = [
-    { name = "Thomas Rohde" }
+    { name = "warshanks" },
+    { name = "Thomas Rohde" },
 ]
 license = { text = "MIT" }
 keywords = ["mcp", "philips-hue", "smart-home", "lighting", "home-automation"]
 classifiers = [
-    "Development Status :: 4 - Beta",
-    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
     "Topic :: Home Automation",
-    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 requires-python = ">=3.10"
 dependencies = [
@@ -28,59 +22,12 @@ dependencies = [
     "uvicorn>=0.30.0",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8.3.0",
-    "pytest-asyncio>=0.24.0",
-    "ruff>=0.8.0",
-    "mypy>=1.13.0",
-]
+[project.scripts]
+hue-mcp = "hue_server:main"
+hue-mcp-api = "hue_api:main"
 
 [project.urls]
-Homepage = "https://github.com/warshanks/hue-mcp"
 Repository = "https://github.com/warshanks/hue-mcp"
-Issues = "https://github.com/warshanks/hue-mcp/issues"
-
-[tool.ruff]
-line-length = 100
-target-version = "py310"
-
-[tool.ruff.lint]
-select = [
-    "E",   # pycodestyle errors
-    "W",   # pycodestyle warnings
-    "F",   # pyflakes
-    "I",   # isort
-    "B",   # flake8-bugbear
-    "C4",  # flake8-comprehensions
-    "UP",  # pyupgrade
-]
-ignore = [
-    "E501",  # line too long (handled by formatter)
-]
-
-[tool.mypy]
-python_version = "3.10"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-disallow_incomplete_defs = true
-check_untyped_defs = true
-strict_optional = true
-warn_redundant_casts = true
-warn_unused_ignores = true
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-asyncio_mode = "auto"
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["."]
-only-include = ["hue_server.py", "hue_lib.py", "hue_api.py"]
 
 [dependency-groups]
 dev = [
@@ -90,4 +37,33 @@ dev = [
     "mypy>=1.13.0",
 ]
 
-[tool.uv.sources]
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["hue_server.py", "hue_lib.py", "hue_api.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "C4", "UP"]
+ignore = ["E501"]  # line too long
+
+[tool.mypy]
+python_version = "3.10"
+files = ["hue_lib.py", "hue_server.py", "hue_api.py"]
+strict_optional = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = "phue"
+ignore_missing_imports = true

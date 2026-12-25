@@ -1,19 +1,21 @@
 
-import contextlib
-from inspect import getdoc
-from typing import Annotated
+"""REST (OpenAPI) server with the same tools as hue_server.py, for clients such as Open WebUI."""
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
+import argparse
+import contextlib
+from collections.abc import AsyncIterator
+from inspect import getdoc
+from typing import Annotated, Any
+
 import uvicorn
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
+
 import hue_lib
 
+
 @contextlib.asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Startup
-    ctx = await hue_lib.connect_to_bridge()
-    yield {"hue_context": ctx}
-    # Shutdown
-    pass
+async def lifespan(app: FastAPI) -> AsyncIterator[dict[str, hue_lib.HueContext]]:
+    yield {"hue_context": await hue_lib.connect_to_bridge()}
 
 app = FastAPI(
     title="Philips Hue OpenAPI Server",
@@ -24,18 +26,16 @@ app = FastAPI(
 
 # --- Dependencies ---
 
-def get_hue_context(request: Request) -> hue_lib.HueContext:
-    return request.state.hue_context
-
-def get_bridge_dep(request: Request):
+def get_bridge_dep(request: Request) -> hue_lib.Bridge:
     return request.state.hue_context.bridge
 
-def get_info_dep(request: Request):
-    return request.state.hue_context.light_info
+def get_info_dep(request: Request) -> dict[str, Any]:
+    info: dict[str, Any] = request.state.hue_context.light_info
+    return info
 
-def get_live_info_dep(request: Request):
+def get_live_info_dep(request: Request) -> dict[str, Any]:
     """Re-read the lights so reads reflect changes made by the Hue app, switches, etc."""
-    ctx = request.state.hue_context
+    ctx: hue_lib.HueContext = request.state.hue_context
     try:
         ctx.light_info = hue_lib.fetch_light_info(ctx.bridge)
     except Exception as e:
@@ -49,7 +49,7 @@ LiveInfoDep = Annotated[dict, Depends(get_live_info_dep)]
 # --- Endpoints ---
 
 @app.get("/lights", description=getdoc(hue_lib.get_lights_impl))
-def get_lights(bridge: BridgeDep, info: LiveInfoDep):
+def get_lights(bridge: BridgeDep, info: LiveInfoDep) -> dict[str, Any]:
     return hue_lib.get_lights_impl(bridge, info)
 
 @app.post("/lights/{light_id}", description=getdoc(hue_lib.set_light_impl))
@@ -62,11 +62,11 @@ def set_light(
     temperature: Annotated[int | None, Body()] = None,
     rgb: Annotated[list[int] | None, Body()] = None,
     effect: Annotated[str | None, Body()] = None,
-):
+) -> str:
     return hue_lib.set_light_impl(bridge, info, light_id, on, brightness, temperature, rgb, effect)
 
 @app.post("/lights/{light_id}/alert", description=getdoc(hue_lib.alert_light_impl))
-def alert_light(light_id: int, bridge: BridgeDep, info: InfoDep):
+def alert_light(light_id: int, bridge: BridgeDep, info: InfoDep) -> str:
     return hue_lib.alert_light_impl(bridge, info, light_id)
 
 @app.post("/groups", description=getdoc(hue_lib.create_group_impl))
@@ -75,7 +75,7 @@ def create_group(
     light_ids: Annotated[list[int], Body()],
     bridge: BridgeDep,
     info: InfoDep,
-):
+) -> str:
     return hue_lib.create_group_impl(bridge, info, name, light_ids)
 
 @app.post("/groups/{group_id}", description=getdoc(hue_lib.set_group_impl))
@@ -86,16 +86,25 @@ def set_group(
     brightness: Annotated[int | None, Body()] = None,
     temperature: Annotated[int | None, Body()] = None,
     rgb: Annotated[list[int] | None, Body()] = None,
-):
+) -> str:
     return hue_lib.set_group_impl(bridge, group_id, on, brightness, temperature, rgb)
 
 @app.get("/scenes", description=getdoc(hue_lib.get_scenes_impl))
-def get_scenes(bridge: BridgeDep):
+def get_scenes(bridge: BridgeDep) -> dict[str, Any] | str:
     return hue_lib.get_scenes_impl(bridge)
 
 @app.post("/groups/{group_id}/scene", description=getdoc(hue_lib.set_scene_impl))
-def set_scene(group_id: int, scene: Annotated[str, Body(embed=True)], bridge: BridgeDep):
+def set_scene(group_id: int, scene: Annotated[str, Body(embed=True)], bridge: BridgeDep) -> str:
     return hue_lib.set_scene_impl(bridge, group_id, scene)
 
+# --- Main Function ---
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Philips Hue REST server")
+    parser.add_argument("--host", default="0.0.0.0", help="address to listen on")
+    parser.add_argument("--port", type=int, default=8000, help="port to listen on")
+    args = parser.parse_args()
+    uvicorn.run(app, host=args.host, port=args.port)
+
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    main()
