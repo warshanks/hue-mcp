@@ -102,7 +102,7 @@ def test_format_light_info():
     assert "1" in result
     assert result["1"]["name"] == "Living Room"
     assert result["1"]["on"] is True
-    assert result["1"]["brightness"] == 254
+    assert result["1"]["brightness"] == 100
     assert result["1"]["reachable"] is True
 
 

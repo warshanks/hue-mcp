@@ -91,6 +91,21 @@ def kelvin_to_mired(kelvin: int) -> int:
     """Convert to mireds, the unit the v1 API's "ct" field takes."""
     return round(1_000_000 / kelvin)
 
+def percent_to_bri(percent: int) -> int:
+    """Convert to the 1-254 scale the v1 API's "bri" field takes."""
+    return round(percent * 254 / 100)
+
+def bri_to_percent(bri: int) -> int:
+    # The dimmest level rounds to 0%, which would read as off.
+    return max(1, round(bri * 100 / 254))
+
+def with_brightness_percent(state: dict[str, Any]) -> dict[str, Any]:
+    """Copy a raw v1 state, replacing "bri" with "brightness" as a percentage."""
+    state = dict(state)
+    if "bri" in state:
+        state["brightness"] = bri_to_percent(state.pop("bri"))
+    return state
+
 def validate_light_id(light_id: int | str, light_info: dict[str, Any]) -> bool:
     return str(light_id) in light_info
 
@@ -101,13 +116,14 @@ def validate_group_id(group_id: int | str, bridge: Bridge) -> bool:
 def format_light_info(light_info: dict[str, Any]) -> dict[str, Any]:
     result = {}
     for light_id, light in light_info.items():
+        state = with_brightness_percent(light["state"])
         result[light_id] = {
             "name": light["name"],
-            "on": light["state"]["on"],
-            "reachable": light["state"].get("reachable", True),
-            "brightness": light["state"].get("bri"),
-            "color_mode": light["state"].get("colormode"),
-            "effect": light["state"].get("effect"),
+            "on": state["on"],
+            "reachable": state.get("reachable", True),
+            "brightness": state.get("brightness"),
+            "color_mode": state.get("colormode"),
+            "effect": state.get("effect"),
             "supported_effects": light.get("supported_effects", []),
             "type": light["type"],
             "model": light.get("modelid"),
@@ -218,7 +234,8 @@ COLOR_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 def brightness_error(brightness: int) -> str | None:
-    return None if 0 <= brightness <= 254 else "Error: Brightness must be 0-254."
+    if 1 <= brightness <= 100: return None
+    return "Error: Brightness must be 1-100%. To go dark, turn the light or group off instead."
 
 def temperature_error(temp: int) -> str | None:
     return None if 2000 <= temp <= 6500 else "Error: Temperature must be 2000K-6500K."
@@ -409,7 +426,7 @@ def get_light_impl(light_id: int, info: dict) -> dict | str:
     lid = str(light_id)
     if lid not in info:
         return f"Error: Light with ID {light_id} not found."
-    return info[lid]
+    return {**info[lid], "state": with_brightness_percent(info[lid]["state"])}
 
 def get_all_groups_impl(bridge: Bridge) -> dict | str:
     try:
@@ -431,7 +448,8 @@ def get_group_impl(group_id: int, bridge: Bridge) -> dict | str:
     try:
         if not validate_group_id(group_id, bridge):
             return f"Error: Group {group_id} not found."
-        return bridge.get_group(int(group_id))
+        group = bridge.get_group(int(group_id))
+        return {**group, "action": with_brightness_percent(group.get("action", {}))}
     except Exception as e:
         return f"Error: {e}"
 
@@ -458,9 +476,8 @@ def turn_off_light_impl(light_id: int, bridge: Bridge, info: dict) -> str:
 
 def set_brightness_impl(light_id: int, brightness: int, bridge: Bridge, info: dict) -> str:
     if error := brightness_error(brightness): return error
-    pct = round((brightness / 254) * 100)
-    return _change_light(light_id, {"on": True, "bri": brightness},
-                         f"brightness set to {brightness} ({pct}%)", bridge, info)
+    return _change_light(light_id, {"on": True, "bri": percent_to_bri(brightness)},
+                         f"brightness set to {brightness}%", bridge, info)
 
 def set_color_rgb_impl(light_id: int, r: int, g: int, b: int, bridge: Bridge, info: dict) -> str:
     if error := rgb_error([r, g, b]): return error
@@ -488,7 +505,8 @@ def turn_off_group_impl(group_id: int, bridge: Bridge) -> str:
 
 def set_group_brightness_impl(group_id: int, brightness: int, bridge: Bridge) -> str:
     if error := brightness_error(brightness): return error
-    return _change_group(group_id, {"bri": brightness}, f"brightness set to {brightness}", bridge)
+    return _change_group(group_id, {"bri": percent_to_bri(brightness)},
+                         f"brightness set to {brightness}%", bridge)
 
 def set_group_color_rgb_impl(group_id: int, r: int, g: int, b: int, bridge: Bridge) -> str:
     if error := rgb_error([r, g, b]): return error
@@ -534,16 +552,16 @@ def create_group_impl(name: str, light_ids: list[int], bridge: Bridge, info: dic
     gid = list(res[0]['success'].values())[0].split('/')[-1]
     return f"Group '{name}' created with ID {gid}."
 
-def quick_scene_impl(name: str, bridge: Bridge, info: dict, rgb: list[int] | None = None, temp: int | None = None, bri: int | None = None, group_id: int = 0) -> str:
+def quick_scene_impl(name: str, bridge: Bridge, info: dict, rgb: list[int] | None = None, temp: int | None = None, brightness: int | None = None, group_id: int = 0) -> str:
     # Validate everything first so a bad value can't leave the scene half applied.
     if rgb is not None and temp is not None:
         return "Error: Give either rgb or temperature, not both."
     state: dict[str, Any] = {"on": True}
     changes = []
-    if bri is not None:
-        if error := brightness_error(bri): return error
-        state["bri"] = bri
-        changes.append(f"bri {bri}")
+    if brightness is not None:
+        if error := brightness_error(brightness): return error
+        state["bri"] = percent_to_bri(brightness)
+        changes.append(f"brightness {brightness}%")
     if rgb is not None:
         if error := rgb_error(rgb): return error
         state["xy"] = rgb_to_xy(*rgb)

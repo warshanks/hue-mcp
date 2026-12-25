@@ -71,13 +71,14 @@ def to_json(data) -> str:
 @mcp.tool()
 def get_all_lights(ctx: Context) -> str:
     """Get information about all lights connected to the Hue bridge, including the
-    running effect and the supported_effects that set_light_effect accepts for each."""
+    running effect and the supported_effects that set_light_effect accepts for each.
+    Brightness is a percentage."""
     result = hue_lib.get_all_lights_impl(get_live_info(ctx))
     return to_json(result)
 
 @mcp.tool()
 def get_light(light_id: int, ctx: Context) -> str:
-    """Get detailed information about a specific light."""
+    """Get detailed information about a specific light. Brightness is a percentage."""
     result = hue_lib.get_light_impl(light_id, get_live_info(ctx))
     return to_json(result) if isinstance(result, dict) else str(result)
 
@@ -90,7 +91,7 @@ def get_all_groups(ctx: Context) -> str:
 
 @mcp.tool()
 def get_group(group_id: int, ctx: Context) -> str:
-    """Get information about a specific light group."""
+    """Get information about a specific light group. Brightness is a percentage."""
     bridge, _ = get_bridge_ctx(ctx)
     result = hue_lib.get_group_impl(group_id, bridge)
     return to_json(result) if isinstance(result, dict) else str(result)
@@ -116,7 +117,7 @@ def turn_off_light(light_id: int, ctx: Context) -> str:
 
 @mcp.tool()
 def set_brightness(light_id: int, brightness: int, ctx: Context) -> str:
-    """Set the brightness of a light (0-254)."""
+    """Set the brightness of a light (1-100%)."""
     bridge, info = get_bridge_ctx(ctx)
     return hue_lib.set_brightness_impl(light_id, brightness, bridge, info)
 
@@ -146,7 +147,7 @@ def turn_off_group(group_id: int, ctx: Context) -> str:
 
 @mcp.tool()
 def set_group_brightness(group_id: int, brightness: int, ctx: Context) -> str:
-    """Set the brightness of all lights in a group (0-254)."""
+    """Set the brightness of all lights in a group (1-100%)."""
     bridge, _ = get_bridge_ctx(ctx)
     return hue_lib.set_group_brightness_impl(group_id, brightness, bridge)
 
@@ -182,7 +183,7 @@ def create_group(name: str, light_ids: list[int], ctx: Context) -> str:
 
 @mcp.tool()
 def quick_scene(name: str, ctx: Context, rgb: list[int] | None = None, temperature: int | None = None, brightness: int | None = None, group_id: int = 0) -> str:
-    """Turn on a group with the given brightness (0-254) and either rgb or temperature (2000-6500K).
+    """Turn on a group with the given brightness (1-100%) and either rgb or temperature (2000-6500K).
 
     Applies to all lights (group 0) unless group_id is given. The name is only a label;
     nothing is saved on the bridge.

@@ -46,11 +46,13 @@ CtxDep = Annotated[hue_lib.HueContext, Depends(get_hue_context)]
 @app.get("/lights")
 def get_all_lights(info: LiveInfoDep):
     """Get information about all lights connected to the Hue bridge, including the
-    running effect and the supported_effects that set_light_effect accepts for each."""
+    running effect and the supported_effects that set_light_effect accepts for each.
+    Brightness is a percentage."""
     return hue_lib.get_all_lights_impl(info)
 
 @app.get("/lights/{light_id}")
 def get_light(light_id: int, info: LiveInfoDep):
+    """Get detailed information about a specific light. Brightness is a percentage."""
     return hue_lib.get_light_impl(light_id, info)
 
 @app.get("/groups")
@@ -59,6 +61,7 @@ def get_all_groups(bridge: BridgeDep):
 
 @app.get("/groups/{group_id}")
 def get_group(group_id: int, bridge: BridgeDep):
+    """Get information about a specific light group. Brightness is a percentage."""
     return hue_lib.get_group_impl(group_id, bridge)
 
 @app.get("/scenes")
@@ -79,6 +82,7 @@ def turn_off_light(light_id: int, bridge: BridgeDep, info: InfoDep):
 
 @app.post("/lights/{light_id}/brightness")
 def set_brightness(light_id: int, brightness: int, bridge: BridgeDep, info: InfoDep):
+    """Set the brightness of a light (1-100%)."""
     return hue_lib.set_brightness_impl(light_id, brightness, bridge, info)
 
 @app.post("/lights/{light_id}/color/rgb")
@@ -118,6 +122,7 @@ def turn_off_group(group_id: int, bridge: BridgeDep):
 
 @app.post("/groups/{group_id}/brightness")
 def set_group_brightness(group_id: int, brightness: int, bridge: BridgeDep):
+    """Set the brightness of all lights in a group (1-100%)."""
     return hue_lib.set_group_brightness_impl(group_id, brightness, bridge)
 
 @app.post("/groups/{group_id}/color/rgb")
@@ -152,6 +157,10 @@ def quick_scene(
     temperature: int | None = None,
     brightness: int | None = None,
 ):
+    """Turn on a group with the given brightness (1-100%) and either rgb or temperature (2000-6500K).
+
+    The name is only a label; nothing is saved on the bridge.
+    """
     return hue_lib.quick_scene_impl(name, bridge, info, rgb, temperature, brightness, group_id)
 
 @app.post("/system/refresh")

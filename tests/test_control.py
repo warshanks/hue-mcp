@@ -56,7 +56,9 @@ class FakeBridge:
     def get_group(self, group_id=None):
         on = [light["state"]["on"] for light in self.lights.values()]
         state = {"any_on": any(on), "all_on": all(on)}
-        room = {"name": "Room", "type": "Room", "lights": list(self.lights), "state": state}
+        action = {k: v for k, v in self.lights["1"]["state"].items() if k in ("on", "bri")}
+        room = {"name": "Room", "type": "Room", "lights": list(self.lights), "state": state,
+                "action": action}
         if group_id is None:
             return {"5": room}  # Like the real bridge, group 0 is not listed...
         return {**room, "name": "Group 0"} if group_id == 0 else room  # ...but is readable
@@ -120,7 +122,7 @@ GROUP_WRITES = {
     "group temperature": lambda b, i: hue_lib.set_group_color_temperature_impl(5, 3000, b),
     "group preset": lambda b, i: hue_lib.set_group_color_preset_impl(5, "red", b),
     "scene": lambda b, i: hue_lib.set_scene_impl(5, "abc", b),
-    "quick scene": lambda b, i: hue_lib.quick_scene_impl("x", b, i, bri=50, group_id=5),
+    "quick scene": lambda b, i: hue_lib.quick_scene_impl("x", b, i, brightness=50, group_id=5),
 }
 
 
@@ -172,13 +174,89 @@ def test_group_change_turns_on_a_fully_off_group(name):
     assert [s["on"] for s in states(bridge)] == [True, True]
 
 
+# --- Brightness is a percentage; the bridge's own scale is 1-254 ---
+
+BRIGHTNESS_WRITES = {
+    "light": lambda b, pct: hue_lib.set_brightness_impl(1, pct, b, b.get_light()),
+    "group": lambda b, pct: hue_lib.set_group_brightness_impl(5, pct, b),
+    "quick scene": lambda b, pct: hue_lib.quick_scene_impl("x", b, {}, brightness=pct, group_id=5),
+}
+brightness_writes = pytest.mark.parametrize("write", BRIGHTNESS_WRITES.values(), ids=BRIGHTNESS_WRITES)
+
+
+@brightness_writes
+@pytest.mark.parametrize("percent, bri", [(1, 3), (50, 127), (100, 254)])
+def test_brightness_is_set_as_a_percentage(write, percent, bri):
+    bridge = FakeBridge()
+    assert f"{percent}%" in write(bridge, percent)
+    assert states(bridge)[0]["bri"] == bri
+
+
+@brightness_writes
+@pytest.mark.parametrize("percent", [-1, 101, 254])
+def test_brightness_outside_the_percentage_range_is_rejected(write, percent):
+    bridge = FakeBridge()
+    result = write(bridge, percent)
+    assert result.startswith("Error") and "1-100%" in result
+    assert bridge.writes == []
+
+
+@brightness_writes
+def test_zero_brightness_is_rejected_because_it_would_leave_the_light_on(write):
+    bridge = FakeBridge()
+    result = write(bridge, 0)
+    assert result.startswith("Error") and "off" in result
+    assert bridge.writes == []
+
+
+def brightness_reads(bridge):
+    info = bridge.get_light()
+    return [hue_lib.get_all_lights_impl(info)["1"]["brightness"],
+            hue_lib.get_light_impl(1, info)["state"]["brightness"],
+            hue_lib.get_group_impl(5, bridge)["action"]["brightness"]]
+
+
+def test_every_percentage_reads_back_as_it_was_set():
+    bridge = FakeBridge()
+    for percent in range(1, 101):
+        hue_lib.set_brightness_impl(1, percent, bridge, bridge.get_light())
+        assert brightness_reads(bridge) == [percent] * 3
+
+
+def test_dimmest_level_reads_as_one_percent_not_zero():
+    bridge = FakeBridge()
+    bridge.lights["1"]["state"]["bri"] = 1
+    assert brightness_reads(bridge) == [1, 1, 1]
+
+
+def test_raw_bridge_brightness_is_never_shown():
+    bridge = FakeBridge()
+    for result in (hue_lib.get_light_impl(1, bridge.get_light()), hue_lib.get_group_impl(5, bridge)):
+        assert "'bri'" not in str(result)
+
+
+def test_reading_a_light_leaves_the_cache_alone():
+    info = FakeBridge().get_light()
+    assert hue_lib.get_light_impl(1, info) == hue_lib.get_light_impl(1, info)
+    assert info == FakeBridge().get_light()
+
+
+def test_lights_and_groups_without_brightness_are_readable():
+    bridge = FakeBridge()
+    del bridge.lights["1"]["state"]["bri"]  # Such as a smart plug
+    info = bridge.get_light()
+    assert hue_lib.get_all_lights_impl(info)["1"]["brightness"] is None
+    assert "brightness" not in hue_lib.get_light_impl(1, info)["state"]
+    assert "brightness" not in hue_lib.get_group_impl(5, bridge)["action"]
+
+
 # --- Groups and scenes ---
 
 def test_quick_scene_defaults_to_all_lights():
     bridge = FakeBridge()
-    result = hue_lib.quick_scene_impl("Dim", bridge, bridge.get_light(), bri=10)
+    result = hue_lib.quick_scene_impl("Dim", bridge, bridge.get_light(), brightness=10)
     assert "Error" not in result
-    assert [s["bri"] for s in states(bridge)] == [10, 10]
+    assert [s["bri"] for s in states(bridge)] == [25, 25]
 
 
 def test_group_zero_can_be_read_and_unknown_groups_cannot():
@@ -188,7 +266,7 @@ def test_group_zero_can_be_read_and_unknown_groups_cannot():
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"bri": 999}, {"rgb": [1, 2]}, {"rgb": [0, 0, 999]}, {"temp": 9}, {"temp": 0},
+    {"brightness": 101}, {"rgb": [1, 2]}, {"rgb": [0, 0, 999]}, {"temp": 9}, {"temp": 0},
     {"rgb": [255, 0, 0], "temp": 3000},
 ])
 def test_invalid_quick_scene_changes_nothing(kwargs):
@@ -260,6 +338,22 @@ async def test_preset_tools_tell_the_model_every_preset_name():
                  paths["/lights/{light_id}/preset"]["post"]["description"],
                  paths["/groups/{group_id}/preset"]["post"]["description"]):
         assert set(hue_lib.COLOR_PRESETS) <= set(re.findall(r"\w+", text))
+
+
+async def test_brightness_tools_say_it_is_a_percentage():
+    import hue_api
+    import hue_server
+    descriptions = {t.name: t.description for t in await hue_server.mcp.list_tools()}
+    paths = hue_api.app.openapi()["paths"]
+    for text in (*(descriptions[t] for t in ("get_all_lights", "get_light", "get_group")),
+                 *(paths[p]["get"].get("description", "")
+                   for p in ("/lights", "/lights/{light_id}", "/groups/{group_id}"))):
+        assert "percent" in text
+    for text in (*(descriptions[t] for t in ("set_brightness", "set_group_brightness", "quick_scene")),
+                 *(paths[p]["post"].get("description", "")
+                   for p in ("/lights/{light_id}/brightness", "/groups/{group_id}/brightness",
+                             "/groups/{group_id}/quick_scene"))):
+        assert "1-100%" in text
 
 
 async def test_prompts_only_reference_things_that_exist():

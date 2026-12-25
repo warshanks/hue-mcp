@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **BREAKING**: Brightness is now a percentage (1-100) everywhere instead of the bridge's 0-254 scale. `get_light` and `get_group` return it as `brightness` in place of the raw `bri`. Setting 0 is rejected, because the bridge treats it as the dimmest level rather than off
+
 ### Fixed
 - Effects that exist only in the Hue v2 API (candle, fire, prism, sparkle, opal, glisten, ...) are now listed per light and can be applied; previously only `colorloop` was accepted
 - The running effect is now reported correctly instead of always showing `none` for v2 effects

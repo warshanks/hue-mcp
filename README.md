@@ -200,12 +200,12 @@ After updating the configuration, restart Claude Desktop for the changes to take
 | `get_all_scenes` | Get information about all scenes |
 | `turn_on_light` | Turn on a specific light |
 | `turn_off_light` | Turn off a specific light |
-| `set_brightness` | Adjust light brightness (0-254) |
+| `set_brightness` | Adjust light brightness (1-100%) |
 | `set_color_rgb` | Set light color using RGB values |
 | `set_color_temperature` | Set light color temperature (2000-6500K) |
 | `turn_on_group` | Turn on all lights in a group |
 | `turn_off_group` | Turn off all lights in a group |
-| `set_group_brightness` | Adjust group brightness (0-254) |
+| `set_group_brightness` | Adjust group brightness (1-100%) |
 | `set_group_color_rgb` | Set color for all lights in a group |
 | `set_group_color_temperature` | Set color temperature for a group (2000-6500K) |
 | `set_scene` | Apply a scene to a group |
@@ -235,7 +235,7 @@ After updating the configuration, restart Claude Desktop for the changes to take
 turn_on_light(1)
 
 # Set a light to 50% brightness
-set_brightness(1, 127)
+set_brightness(1, 50)
 
 # Change a light color to purple
 set_color_rgb(1, 128, 0, 128)
@@ -264,7 +264,7 @@ set_group_color_preset(3, "energize")
 set_scene(2, "abc123")  # Group 2, scene ID abc123
 
 # Create a quick relaxing scene for the living room
-quick_scene("Evening Relaxation", group_id=2, rgb=[255, 147, 41], brightness=120)
+quick_scene("Evening Relaxation", group_id=2, rgb=[255, 147, 41], brightness=47)
 ```
 
 ## Advanced Options
