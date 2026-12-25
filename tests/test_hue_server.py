@@ -10,7 +10,7 @@ import pytest
 
 def test_rgb_to_xy_pure_red():
     """Test RGB to XY conversion for pure red."""
-    from hue_server import rgb_to_xy
+    from hue_lib import rgb_to_xy
     
     result = rgb_to_xy(255, 0, 0)
     assert isinstance(result, list)
@@ -22,7 +22,7 @@ def test_rgb_to_xy_pure_red():
 
 def test_rgb_to_xy_pure_green():
     """Test RGB to XY conversion for pure green."""
-    from hue_server import rgb_to_xy
+    from hue_lib import rgb_to_xy
     
     result = rgb_to_xy(0, 255, 0)
     assert isinstance(result, list)
@@ -34,7 +34,7 @@ def test_rgb_to_xy_pure_green():
 
 def test_rgb_to_xy_pure_blue():
     """Test RGB to XY conversion for pure blue."""
-    from hue_server import rgb_to_xy
+    from hue_lib import rgb_to_xy
     
     result = rgb_to_xy(0, 0, 255)
     assert isinstance(result, list)
@@ -45,7 +45,7 @@ def test_rgb_to_xy_pure_blue():
 
 def test_rgb_to_xy_black():
     """Test RGB to XY conversion for black (should return [0, 0])."""
-    from hue_server import rgb_to_xy
+    from hue_lib import rgb_to_xy
     
     result = rgb_to_xy(0, 0, 0)
     assert result == [0.0, 0.0]
@@ -53,7 +53,7 @@ def test_rgb_to_xy_black():
 
 def test_rgb_to_xy_white():
     """Test RGB to XY conversion for white."""
-    from hue_server import rgb_to_xy
+    from hue_lib import rgb_to_xy
     
     result = rgb_to_xy(255, 255, 255)
     assert isinstance(result, list)
@@ -65,7 +65,7 @@ def test_rgb_to_xy_white():
 
 def test_validate_light_id():
     """Test light ID validation."""
-    from hue_server import validate_light_id
+    from hue_lib import validate_light_id
     
     light_info = {
         "1": {"name": "Light 1"},
@@ -80,7 +80,7 @@ def test_validate_light_id():
 
 def test_format_light_info():
     """Test light information formatting."""
-    from hue_server import format_light_info
+    from hue_lib import format_light_info
     
     light_info = {
         "1": {

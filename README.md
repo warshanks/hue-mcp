@@ -24,7 +24,6 @@ Now supports **multiple homes/bridges** with automatic subnet detection!
     - [Manual Configuration](#manual-configuration)
     - [Test with MCP Inspector](#test-with-mcp-inspector)
   - [API Reference](#api-reference)
-    - [Resources](#resources)
     - [Tools](#tools)
     - [Prompts](#prompts)
   - [Examples](#examples)
@@ -52,7 +51,7 @@ This server leverages the Model Context Protocol (MCP) to provide a seamless int
 - **Comprehensive Group Management**: Control multiple lights together, create custom groups
 - **Scene Handling**: Apply existing scenes, create quick custom lighting scenes
 - **Activity-Based Presets**: Ready-made settings for reading, relaxation, concentration, and more
-- **Special Effects**: Access dynamic lighting effects like color loops
+- **Special Effects**: Discover and apply the dynamic effects each light supports, such as candle, fire, sparkle, and color loop
 - **Multi-Home Support**: Automatically detects network changes and switches to the appropriate Hue Bridge configuration
 - **Natural Language Control**: Specialized prompts for lighting control through conversation
 - **Secure Local Integration**: Connects directly to your Hue bridge on your local network
@@ -190,21 +189,11 @@ After updating the configuration, restart Claude Desktop for the changes to take
 
 ## API Reference
 
-### Resources
-
-| Resource | Description |
-|----------|-------------|
-| `hue://lights` | Information about all lights |
-| `hue://lights/{light_id}` | Detailed information about a specific light |
-| `hue://groups` | Information about all light groups |
-| `hue://groups/{group_id}` | Information about a specific group |
-| `hue://scenes` | Information about all scenes |
-
 ### Tools
 
 | Tool | Description |
 |------|-------------|
-| `get_all_lights` | Get information about all lights |
+| `get_all_lights` | Get information about all lights, including the effects each supports |
 | `get_light` | Get detailed information about a specific light |
 | `get_all_groups` | Get information about all light groups |
 | `get_group` | Get information about a specific group |
@@ -218,15 +207,16 @@ After updating the configuration, restart Claude Desktop for the changes to take
 | `turn_off_group` | Turn off all lights in a group |
 | `set_group_brightness` | Adjust group brightness (0-254) |
 | `set_group_color_rgb` | Set color for all lights in a group |
+| `set_group_color_temperature` | Set color temperature for a group (2000-6500K) |
 | `set_scene` | Apply a scene to a group |
 | `find_light_by_name` | Search for lights by name |
 | `create_group` | Create a new light group |
-| `quick_scene` | Apply custom settings to create a scene |
-| `refresh_lights` | Update light information cache |
-| `set_color_preset` | Apply a color preset to a light |
-| `set_group_color_preset` | Apply a color preset to a group |
+| `quick_scene` | Set brightness and color for a group, or all lights by default, in one step |
+| `refresh_lights` | Re-read the light list (reading lights also does this) |
+| `set_color_preset` | Apply a color preset to a light (warm, cool, daylight, concentration, relax, reading, energize, red, green, blue, purple, orange) |
+| `set_group_color_preset` | Apply one of the same presets to a group |
 | `alert_light` | Make a light flash briefly |
-| `set_light_effect` | Set dynamic effects like color loops |
+| `set_light_effect` | Set any effect the light supports (candle, fire, colorloop, ...), or `none` to stop |
 
 ### Prompts
 
@@ -330,7 +320,7 @@ uv run python hue_server.py --log-level debug
 ## Troubleshooting
 
 - **Bridge not found**: If automatic discovery doesn't work, you have two options:
-  1. Manually edit the `BRIDGE_IP` variable in `hue_server.py` with your bridge's IP address.
+  1. Set the `BRIDGE_IP_OVERRIDE` variable in `hue_lib.py` to your bridge's IP address, e.g. `"192.168.1.100"`.
   2. Manually create a config file in `~/.hue-mcp/config.json` with the following list format:
      ```json
      {
@@ -344,7 +334,7 @@ uv run python hue_server.py --log-level debug
      ```
 
 - **Connection issues**: Delete `~/.hue-mcp/config.json` and restart the server to trigger a fresh discovery and authentication process.
-- **Light control not working**: Use `refresh_lights` tool to update the light information cache.
+- **New light not found**: Use the `refresh_lights` tool to pick up lights added since the server started.
 - **Groups or scenes not showing up**: Restart the bridge and server to sync all data.
 
 ## How It Works
@@ -353,9 +343,8 @@ This server connects to your Philips Hue bridge using the `phue` Python library 
 
 1. The server identifies the correct bridge for your current network.
 2. It authenticates using stored credentials (or asks you to press the Link Button on the bridge).
-3. It provides resources that describe your lighting setup.
-4. It exposes tools that Claude can use to control your lights.
-5. It offers prompts that help Claude understand how to interact with your lights.
+3. It exposes tools that Claude can use to read and control your lights.
+4. It offers prompts that help Claude understand how to interact with your lights.
 
 All communication with your Hue system happens locally within your network for security and privacy.
 
@@ -367,15 +356,15 @@ We are passionate about supporting contributors of all levels of experience and 
 
 ```
 hue-mcp/
-├── hue_server.py       # Main MCP server implementation
+├── hue_server.py       # MCP server
+├── hue_api.py          # OpenAPI (REST) server with the same features
+├── hue_lib.py          # Bridge connection and light control shared by both
 ├── pyproject.toml      # Project configuration and dependencies
 ├── README.md           # This file
 ├── CONTRIBUTING.md     # Contribution guidelines
 ├── CHANGELOG.md        # Version history
 ├── LICENSE             # MIT License
 ├── tests/              # Test suite
-│   ├── __init__.py
-│   └── test_hue_server.py
 └── .venv/              # Virtual environment (created during setup)
 ```
 

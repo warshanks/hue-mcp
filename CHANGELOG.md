@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Effects that exist only in the Hue v2 API (candle, fire, prism, sparkle, opal, glisten, ...) are now listed per light and can be applied; previously only `colorloop` was accepted
+- The running effect is now reported correctly instead of always showing `none` for v2 effects
+- Color temperature presets (warm, cool, relax, reading, ...) sent Kelvin where the bridge expects mireds
+- Tools reported success even when the bridge rejected the change or could not be reached
+- Light reads returned the state from server startup; they now query the bridge
+- Changes failed on lights switched off since the server last read them
+- Group 0 (all lights) was rejected, so `quick_scene` always failed with its default group
+- `quick_scene` turned lights on before rejecting invalid values
+- Preset tools did not tell the model which presets exist
+- The bridge's app key was written to the logs on every start
+- Startup messages could corrupt the MCP stream in stdio mode when stdout is unbuffered
+- The `control_lights` prompt and README referred to `hue://` resources that do not exist
+- Installing without the lockfile picked up mcp 2.x, which this server does not support
+- The built wheel was missing modules the server needs
+
 ## [0.3.0] - 2025-10-30
 
 ### Changed

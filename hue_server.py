@@ -5,276 +5,42 @@ A Model Context Protocol (MCP) server that provides a comprehensive interface to
 Philips Hue smart lighting systems. This server enables AI assistants like Claude to
 interact with your Hue lights using natural language.
 
-Features:
-    - Complete light control (on/off, brightness, color, temperature)
-    - Group management for controlling multiple lights
-    - Scene handling and custom lighting setups
-    - Activity-based presets for different moods
-    - Dynamic lighting effects
-
-Requirements:
-    - phue: Python library for Philips Hue API
-    - mcp: Model Context Protocol Python SDK
-
-Setup:
-    1. Install dependencies: uv sync
-    2. Run the server: uv run python hue_server.py
-    3. Press the link button on your Hue bridge when prompted during first run
-    4. Configuration is saved in ~/.hue-mcp/config.json
-
-Usage:
-
-    # Install in Claude Desktop
-    uv run mcp install hue_server.py --name "Philips Hue"
-
-    # Direct execution with stdio transport (default)
-    uv run python hue_server.py
-
-    # Run with SSE transport instead
-    uv run python hue_server.py --sse
-
-Author: Thomas Rohde
-License: MIT
-Version: 0.3.0
+See hue_lib.py for core logic.
 """
 
 import json
 import logging
-import os
 import sys
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
-from phue import Bridge, PhueRegistrationException
-import asyncio
-import socket
+import uvicorn
+from starlette.responses import JSONResponse
 
-# --- Configuration ---
-# You can customize these values or load from a config file
-
-# Bridge IP - can be set to None for auto-discovery
-BRIDGE_IP = None  # Example: "192.168.1.100"
-
-# Path to store bridge connection info
-CONFIG_DIR = os.path.expanduser("~/.hue-mcp")
-CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+import hue_lib
 
 # Configure logging
 logging.basicConfig(level=logging.INFO,
                    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("hue-mcp")
 
-# --- Helper Functions ---
-
-def get_local_ip() -> str:
-    """
-    Get the local IP address of the machine.
-    Uses a dummy connection to determine the interface IP used for routing.
-    """
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        # doesn't even have to be reachable
-        s.connect(('10.255.255.255', 1))
-        IP = s.getsockname()[0]
-    except Exception:
-        IP = '127.0.0.1'
-    finally:
-        s.close()
-    return IP
-
-def get_subnet(ip: str) -> str:
-    """
-    Get the subnet (first 3 octets) of an IP address.
-    Example: 192.168.1.100 -> 192.168.1
-    """
-    return '.'.join(ip.split('.')[:3])
-
 # --- Server Context Setup ---
 
-@dataclass
-class HueContext:
-    """Context object holding the Hue bridge connection and light information cache."""
-    bridge: Bridge
-    light_info: dict[str, Any]  # Cache of light information
-
 @asynccontextmanager
-async def hue_lifespan(server: FastMCP) -> AsyncIterator[HueContext]:
+async def hue_lifespan(server: FastMCP):
+    """Manage connection to Hue Bridge.
+
+    Fail fast and loudly. Starting degraded and retrying on first use would defer the
+    error to a tool call, which means paying for a model round-trip before learning
+    the bridge is unreachable. Dying here surfaces the server as failed in the host
+    app immediately, at no cost.
     """
-    Manage connection to Hue Bridge.
-
-    This function handles:
-    1. Discovery or connection to the bridge
-    2. Storing/loading connection info
-    3. Building a cache of light information
-    """
-    # Ensure config directory exists
-    os.makedirs(CONFIG_DIR, exist_ok=True)
-
-    # Get local subnet for matching
-    local_ip = get_local_ip()
-    local_subnet = get_subnet(local_ip)
-    logger.info(f"Detected local IP: {local_ip}, Subnet: {local_subnet}")
-
-    bridge_ip = BRIDGE_IP
-    bridge_username = None
-    config = {}
-
-    # Load and potentially migrate config
-    if os.path.exists(CONFIG_FILE):
-        try:
-            with open(CONFIG_FILE) as f:
-                config = json.load(f)
-
-            # Migration/Normalization
-            save_needed = False
-            if 'bridge_ip' in config and 'bridges' not in config:
-                # Legacy format -> convert to list
-                logger.info("Migrating legacy config to new format...")
-                config = {
-                    'bridges': [{
-                        'bridge_ip': config['bridge_ip'],
-                        'username': config.get('username')
-                    }]
-                }
-                save_needed = True
-
-            if 'bridges' not in config:
-                config['bridges'] = []
-
-            if save_needed:
-                with open(CONFIG_FILE, 'w') as f:
-                    json.dump(config, f, indent=2)
-                logger.info(f"Migrated and saved configuration to {CONFIG_FILE}")
-
-            # Try to find a matching bridge for the current subnet
-            logger.info("Checking for bridge configuration matching local subnet...")
-            for bridge_cfg in config['bridges']:
-                b_ip = bridge_cfg.get('bridge_ip')
-                if b_ip and get_subnet(b_ip) == local_subnet:
-                    bridge_ip = b_ip
-                    bridge_username = bridge_cfg.get('username')
-                    logger.info(f"Found matching bridge configuration for {bridge_ip}")
-                    break
-
-            if not bridge_ip and config['bridges']:
-                logger.info("No matching bridge found for this subnet.")
-
-        except Exception as e:
-            logger.error(f"Error loading/migrating config: {e}")
-            # Fallback to empty config if corrupt
-            config = {'bridges': []}
-
-    # Initialize Bridge
     try:
-        # If no IP specified/found, attempt discovery
-        if not bridge_ip:
-            logger.info("No bridge IP configured for this subnet, attempting discovery...")
-
-            # Try native discovery first (sometimes works)
-            try:
-                # Note: Bridge() might load a default config file if it exists, yielding a stale IP
-                bridge = Bridge()
-                candidate_ip = bridge.ip
-                if get_subnet(candidate_ip) == local_subnet:
-                    bridge_ip = candidate_ip
-                    logger.info(f"Native discovery found local bridge at {bridge_ip}")
-                else:
-                    logger.info(f"Native discovery/cache found {candidate_ip}, but it's not in local subnet {local_subnet}. Ignoring.")
-            except Exception:
-                pass
-
-            if not bridge_ip:
-                # Fallback to web discovery
-                logger.info("Native discovery failed or yielded non-local IP, trying web discovery...")
-                discovered_ip = discover_bridge_ip()
-                if discovered_ip and get_subnet(discovered_ip) == local_subnet:
-                    bridge_ip = discovered_ip
-                    logger.info(f"Web discovery found bridge at {bridge_ip}")
-                elif discovered_ip:
-                     logger.warning(f"Web discovery found {discovered_ip}, but it's not in local subnet {local_subnet}. Ignoring.")
-
-                if not bridge_ip:
-                    raise Exception("Could not discover a local Hue Bridge. Please ensure you are on the same network.")
-
-        logger.info(f"Connecting to bridge at {bridge_ip}")
-        bridge = None
-        for i in range(10):  # Try for about 30 seconds
-            try:
-                # Bridge instantiation attempts connection/registration automatically
-                bridge = Bridge(bridge_ip, username=bridge_username)
-                bridge.connect()
-                break
-            except PhueRegistrationException:
-                logger.warning(f"Link button not pressed. Please press the button on your Hue Bridge now! (Attempt {i+1}/10)")
-                # Wait 3 seconds before retrying
-                await asyncio.sleep(3)
-        else:
-             # Final attempt or raise if loop finishes without success
-             if not bridge:
-                 bridge = Bridge(bridge_ip, username=bridge_username)
-             bridge.connect()
-
-        # Save the configuration (append if new)
-        new_bridge_data = {
-            'bridge_ip': bridge.ip,
-            'username': bridge.username
-        }
-
-        # Check if we need to update or append
-        existing_entry = False
-        if 'bridges' not in config:
-            config['bridges'] = []
-
-        for i, b in enumerate(config['bridges']):
-            if b.get('bridge_ip') == bridge.ip:
-                config['bridges'][i] = new_bridge_data
-                existing_entry = True
-                break
-
-        if not existing_entry:
-            config['bridges'].append(new_bridge_data)
-
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump(config, f, indent=2)
-            logger.info(f"Saved configuration to {CONFIG_FILE}")
-
-        # Build a cache of light information for faster access
-        light_info = bridge.get_light()
-
-        # Initialize and yield the context
-        yield HueContext(bridge=bridge, light_info=light_info)
-
-    except PhueRegistrationException:
-         logger.error("Failed to register with Hue Bridge. Please ensure you pressed the link button.")
-         raise
+        ctx = await hue_lib.connect_to_bridge()
     except Exception as e:
-        logger.error(f"Error connecting to Hue bridge: {e}")
-        # Re-raise to inform the server of the failure
+        logger.error(hue_lib.unavailable_message(str(e)))
         raise
-    finally:
-        # No explicit cleanup needed for bridge
-        pass
-
-# --- Utility Functions ---
-
-def discover_bridge_ip() -> str | None:
-    """
-    Discover Hue Bridge IP via meethue.com API.
-
-    This is a robust fallback when local UPnP/N-UPnP discovery fails.
-    """
-    try:
-        import urllib.request
-        with urllib.request.urlopen('https://discovery.meethue.com/', timeout=5) as response:
-            data = json.loads(response.read().decode())
-            if isinstance(data, list) and len(data) > 0:
-                return data[0].get('internalipaddress')
-    except Exception as e:
-        logger.debug(f"Web discovery failed: {e}")
-    return None
+    yield ctx
 
 # Create MCP server
 mcp = FastMCP(
@@ -285,966 +51,192 @@ mcp = FastMCP(
 
 # --- Utility Functions ---
 
-def get_bridge_ctx(ctx: Context) -> tuple[Bridge, dict[str, Any]]:
-    """
-    Get the Hue bridge and light info from the request context.
-
-    Args:
-        ctx: The MCP request context
-
-    Returns:
-        Tuple containing the Bridge instance and light information dictionary
-    """
-    hue_ctx = ctx.request_context.lifespan_context
+def get_bridge_ctx(ctx: Context) -> tuple[hue_lib.Bridge, dict]:
+    """Get the Hue bridge and light info from the request context."""
+    hue_ctx: hue_lib.HueContext = ctx.request_context.lifespan_context
     return hue_ctx.bridge, hue_ctx.light_info
 
-def rgb_to_xy(r: int, g: int, b: int) -> list[float]:
-    """
-    Convert RGB color values to XY color space used by Philips Hue.
+def get_live_info(ctx: Context) -> dict:
+    """Re-read the lights so reads reflect changes made by the Hue app, switches, etc."""
+    hue_ctx: hue_lib.HueContext = ctx.request_context.lifespan_context
+    hue_lib.refresh_lights_impl(hue_ctx.bridge, hue_ctx)
+    return hue_ctx.light_info
 
-    The Philips Hue system uses the CIE 1931 color space, which is more accurate
-    for representing colors than RGB. This function performs the conversion using
-    gamma correction and the Wide RGB D65 conversion matrix.
-
-    Args:
-        r: Red value (0-255)
-        g: Green value (0-255)
-        b: Blue value (0-255)
-
-    Returns:
-        List containing [x, y] coordinates in the CIE color space, where both
-        values are floats between 0 and 1.
-
-    Example:
-        >>> rgb_to_xy(255, 0, 0)  # Pure red
-        [0.6484272236872118, 0.330856101472778]
-    """
-    # Normalize RGB values to 0-1 range
-    r, g, b = r / 255.0, g / 255.0, b / 255.0
-
-    # Apply gamma correction for more accurate color representation
-    # Use inverse sRGB companding
-    r = pow((r + 0.055) / 1.055, 2.4) if r > 0.04045 else r / 12.92
-    g = pow((g + 0.055) / 1.055, 2.4) if g > 0.04045 else g / 12.92
-    b = pow((b + 0.055) / 1.055, 2.4) if b > 0.04045 else b / 12.92
-
-    # Convert to XYZ using the Wide RGB D65 conversion matrix
-    X = r * 0.649926 + g * 0.103455 + b * 0.197109
-    Y = r * 0.234327 + g * 0.743075 + b * 0.022598
-    Z = r * 0.000000 + g * 0.053077 + b * 1.035763
-
-    # Calculate xy values from XYZ
-    sum_XYZ = X + Y + Z
-    if sum_XYZ == 0:
-        # Return a default value for black (0,0,0)
-        return [0.0, 0.0]
-
-    x = X / sum_XYZ
-    y = Y / sum_XYZ
-
-    return [x, y]
-
-def validate_light_id(light_id: int, light_info: dict[str, Any]) -> bool:
-    """
-    Validate that a light ID exists in the light information dictionary.
-
-    Args:
-        light_id: The light ID to validate
-        light_info: Dictionary of light information from the bridge
-
-    Returns:
-        True if the light ID exists, False otherwise
-    """
-    return str(light_id) in light_info
-
-def validate_group_id(group_id: int, bridge: Bridge) -> bool:
-    """
-    Validate that a group ID exists on the Hue bridge.
-
-    Args:
-        group_id: The group ID to validate
-        bridge: The Hue bridge instance
-
-    Returns:
-        True if the group ID exists, False otherwise
-    """
-    groups = bridge.get_group()
-    return str(group_id) in groups
-
-def format_light_info(light_info: dict[str, Any]) -> dict[str, Any]:
-    """Format light information for display."""
-    result = {}
-    for light_id, light in light_info.items():
-        # Extract the most useful information
-        result[light_id] = {
-            "name": light["name"],
-            "on": light["state"]["on"],
-            "reachable": light["state"].get("reachable", True),
-            "brightness": light["state"].get("bri"),
-            "color_mode": light["state"].get("colormode"),
-            "type": light["type"],
-            "model": light.get("modelid"),
-            "manufacturer": light.get("manufacturername"),
-        }
-    return result
-
-# --- Convert Resources to Tools ---
-
-@mcp.tool()
-def get_all_lights(ctx: Context) -> str:
-    """
-    Get information about all lights connected to the Hue bridge.
-
-    Returns:
-        JSON string containing information about all lights
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    # Format the light information for better readability
-    formatted_info = format_light_info(light_info)
-
-    return json.dumps(formatted_info, indent=2)
-
-@mcp.tool()
-def get_light(light_id: int, ctx: Context) -> str:
-    """
-    Get detailed information about a specific light.
-
-    Args:
-        light_id: The ID of the light
-
-    Returns:
-        JSON string containing detailed information about the light
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Convert light_id to string for dict lookup
-        light_id_str = str(light_id)
-
-        # Check if the light exists
-        if light_id_str not in light_info:
-            return f"Error: Light with ID {light_id} not found."
-
-        return json.dumps(light_info[light_id_str], indent=2)
-    except Exception as e:
-        logger.error(f"Error getting light {light_id}: {e}")
-        return f"Error: {str(e)}"
-
-@mcp.tool()
-def get_all_groups(ctx: Context) -> str:
-    """
-    Get information about all light groups.
-
-    Returns:
-        JSON string containing information about all groups
-    """
-    bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        groups = bridge.get_group()
-
-        # Format the groups for better readability
-        formatted_groups = {}
-        for group_id, group in groups.items():
-            formatted_groups[group_id] = {
-                "name": group["name"],
-                "type": group["type"],
-                "lights": group["lights"],
-                "on": group["state"]["all_on"],
-                "any_on": group["state"]["any_on"]
-            }
-
-        return json.dumps(formatted_groups, indent=2)
-    except Exception as e:
-        logger.error(f"Error getting groups: {e}")
-        return f"Error: {str(e)}"
-
-@mcp.tool()
-def get_group(group_id: int, ctx: Context) -> str:
-    """
-    Get information about a specific light group.
-
-    Args:
-        group_id: The ID of the group
-
-    Returns:
-        JSON string containing information about the group
-    """
-    bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        groups = bridge.get_group()
-
-        # Convert group_id to string for dict lookup
-        group_id_str = str(group_id)
-
-        # Check if the group exists
-        if group_id_str not in groups:
-            return f"Error: Group with ID {group_id} not found."
-
-        return json.dumps(groups[group_id_str], indent=2)
-    except Exception as e:
-        logger.error(f"Error getting group {group_id}: {e}")
-        return f"Error: {str(e)}"
-
-@mcp.tool()
-def get_all_scenes(ctx: Context) -> str:
-    """
-    Get information about all scenes.
-
-    Returns:
-        JSON string containing information about all scenes
-    """
-    bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        scenes = bridge.get_scene()
-
-        # Format the scenes for better readability
-        formatted_scenes = {}
-        for scene_id, scene in scenes.items():
-            formatted_scenes[scene_id] = {
-                "name": scene.get("name", "Unknown"),
-                "type": scene.get("type", "Unknown"),
-                "group": scene.get("group"),
-                "lights": scene.get("lights", []),
-                "owner": scene.get("owner")
-            }
-
-        return json.dumps(formatted_scenes, indent=2)
-    except Exception as e:
-        logger.error(f"Error getting scenes: {e}")
-        return f"Error: {str(e)}"
+def to_json(data) -> str:
+    """Readably format JSON."""
+    return json.dumps(data, indent=2)
 
 # --- Tools ---
 
 @mcp.tool()
+def get_all_lights(ctx: Context) -> str:
+    """Get information about all lights connected to the Hue bridge, including the
+    running effect and the supported_effects that set_light_effect accepts for each."""
+    result = hue_lib.get_all_lights_impl(get_live_info(ctx))
+    return to_json(result)
+
+@mcp.tool()
+def get_light(light_id: int, ctx: Context) -> str:
+    """Get detailed information about a specific light."""
+    result = hue_lib.get_light_impl(light_id, get_live_info(ctx))
+    return to_json(result) if isinstance(result, dict) else str(result)
+
+@mcp.tool()
+def get_all_groups(ctx: Context) -> str:
+    """Get information about all light groups. Group 0, all lights, is not listed but always works."""
+    bridge, _ = get_bridge_ctx(ctx)
+    result = hue_lib.get_all_groups_impl(bridge)
+    return to_json(result) if isinstance(result, dict) else str(result)
+
+@mcp.tool()
+def get_group(group_id: int, ctx: Context) -> str:
+    """Get information about a specific light group."""
+    bridge, _ = get_bridge_ctx(ctx)
+    result = hue_lib.get_group_impl(group_id, bridge)
+    return to_json(result) if isinstance(result, dict) else str(result)
+
+@mcp.tool()
+def get_all_scenes(ctx: Context) -> str:
+    """Get information about all scenes."""
+    bridge, _ = get_bridge_ctx(ctx)
+    result = hue_lib.get_all_scenes_impl(bridge)
+    return to_json(result) if isinstance(result, dict) else str(result)
+
+@mcp.tool()
 def turn_on_light(light_id: int, ctx: Context) -> str:
-    """
-    Turn on a specific light by ID.
-
-    Args:
-        light_id: The ID of the light to turn on
-
-    Returns:
-        Confirmation message
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        bridge.set_light(light_id, 'on', True)
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) turned on."
-    except Exception as e:
-        logger.error(f"Error turning on light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Turn on a specific light by ID."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.turn_on_light_impl(light_id, bridge, info)
 
 @mcp.tool()
 def turn_off_light(light_id: int, ctx: Context) -> str:
-    """
-    Turn off a specific light by ID.
-
-    Args:
-        light_id: The ID of the light to turn off
-
-    Returns:
-        Confirmation message
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        bridge.set_light(light_id, 'on', False)
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) turned off."
-    except Exception as e:
-        logger.error(f"Error turning off light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Turn off a specific light by ID."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.turn_off_light_impl(light_id, bridge, info)
 
 @mcp.tool()
 def set_brightness(light_id: int, brightness: int, ctx: Context) -> str:
-    """
-    Set the brightness of a light.
-
-    Args:
-        light_id: The ID of the light
-        brightness: Brightness level (0-254)
-
-    Returns:
-        Confirmation message
-    """
-    if not 0 <= brightness <= 254:
-        return "Error: Brightness must be between 0 and 254."
-
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Turn on the light if it's off
-        if not light_info[str(light_id)]['state']['on']:
-            bridge.set_light(light_id, 'on', True)
-
-        bridge.set_light(light_id, 'bri', brightness)
-
-        # Calculate brightness percentage for user feedback
-        percentage = round((brightness / 254) * 100)
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) brightness set to {brightness} ({percentage}%)."
-    except Exception as e:
-        logger.error(f"Error setting brightness for light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Set the brightness of a light (0-254)."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.set_brightness_impl(light_id, brightness, bridge, info)
 
 @mcp.tool()
 def set_color_rgb(light_id: int, red: int, green: int, blue: int, ctx: Context) -> str:
-    """
-    Set light color using RGB values.
-
-    Args:
-        light_id: The ID of the light
-        red: Red value (0-255)
-        green: Green value (0-255)
-        blue: Blue value (0-255)
-
-    Returns:
-        Confirmation message
-    """
-    if not all(0 <= c <= 255 for c in (red, green, blue)):
-        return "Error: RGB values must be between 0 and 255."
-
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Check if light supports color
-        if 'xy' not in light_info[str(light_id)]['state']:
-            return f"Error: Light {light_id} ({light_info[str(light_id)]['name']}) does not support color."
-
-        # Turn on the light if it's off
-        if not light_info[str(light_id)]['state']['on']:
-            bridge.set_light(light_id, 'on', True)
-
-        xy = rgb_to_xy(red, green, blue)
-        bridge.set_light(light_id, 'xy', xy)
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) color set to RGB({red}, {green}, {blue})."
-    except Exception as e:
-        logger.error(f"Error setting RGB color for light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Set light color using RGB values (0-255)."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.set_color_rgb_impl(light_id, red, green, blue, bridge, info)
 
 @mcp.tool()
 def set_color_temperature(light_id: int, temperature: int, ctx: Context) -> str:
-    """
-    Set the color temperature of a light in Kelvin.
-
-    Color temperature controls the warmth or coolness of white light:
-    - 2000K-2700K: Warm white (cozy, relaxing)
-    - 3000K-4000K: Neutral white (natural daylight)
-    - 5000K-6500K: Cool white (energizing, focused)
-
-    Args:
-        light_id: The ID of the light
-        temperature: Color temperature in Kelvin (2000-6500)
-
-    Returns:
-        Confirmation message
-
-    Example:
-        set_color_temperature(1, 2700)  # Warm white for evening
-        set_color_temperature(2, 6500)  # Cool white for working
-    """
-    if not 2000 <= temperature <= 6500:
-        return "Error: Temperature must be between 2000K and 6500K."
-
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Check if light supports color temperature
-        if 'ct' not in light_info[str(light_id)]['state']:
-            return f"Error: Light {light_id} ({light_info[str(light_id)]['name']}) does not support color temperature."
-
-        # Turn on the light if it's off
-        if not light_info[str(light_id)]['state']['on']:
-            bridge.set_light(light_id, 'on', True)
-
-        # Convert temperature in Kelvin to mired (micro reciprocal degree)
-        # Mired is what the Hue API uses internally
-        mired = int(1000000 / temperature)
-        bridge.set_light(light_id, 'ct', mired)
-
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) color temperature set to {temperature}K."
-    except Exception as e:
-        logger.error(f"Error setting color temperature for light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Set the color temperature of a light (2000-6500K)."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.set_color_temperature_impl(light_id, temperature, bridge, info)
 
 @mcp.tool()
 def turn_on_group(group_id: int, ctx: Context) -> str:
-    """
-    Turn on all lights in a specific group.
-
-    Args:
-        group_id: The ID of the group
-
-    Returns:
-        Confirmation message
-    """
+    """Turn on all lights in a specific group."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        bridge.set_group(group_id, 'on', True)
-        return f"Group {group_id} ({group_name}) turned on."
-    except Exception as e:
-        logger.error(f"Error turning on group {group_id}: {e}")
-        return f"Error: {str(e)}"
+    return hue_lib.turn_on_group_impl(group_id, bridge)
 
 @mcp.tool()
 def turn_off_group(group_id: int, ctx: Context) -> str:
-    """
-    Turn off all lights in a specific group.
-
-    Args:
-        group_id: The ID of the group
-
-    Returns:
-        Confirmation message
-    """
+    """Turn off all lights in a specific group."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        bridge.set_group(group_id, 'on', False)
-        return f"Group {group_id} ({group_name}) turned off."
-    except Exception as e:
-        logger.error(f"Error turning off group {group_id}: {e}")
-        return f"Error: {str(e)}"
+    return hue_lib.turn_off_group_impl(group_id, bridge)
 
 @mcp.tool()
 def set_group_brightness(group_id: int, brightness: int, ctx: Context) -> str:
-    """
-    Set the brightness of all lights in a group.
-
-    Args:
-        group_id: The ID of the group
-        brightness: Brightness level (0-254)
-
-    Returns:
-        Confirmation message
-    """
-    if not 0 <= brightness <= 254:
-        return "Error: Brightness must be between 0 and 254."
-
+    """Set the brightness of all lights in a group (0-254)."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        # Turn on the group if it's off
-        if not group_info['state']['any_on']:
-            bridge.set_group(group_id, 'on', True)
-
-        bridge.set_group(group_id, 'bri', brightness)
-
-        # Calculate brightness percentage for user feedback
-        percentage = round((brightness / 254) * 100)
-        return f"Group {group_id} ({group_name}) brightness set to {brightness} ({percentage}%)."
-    except Exception as e:
-        logger.error(f"Error setting brightness for group {group_id}: {e}")
-        return f"Error: {str(e)}"
+    return hue_lib.set_group_brightness_impl(group_id, brightness, bridge)
 
 @mcp.tool()
 def set_group_color_rgb(group_id: int, red: int, green: int, blue: int, ctx: Context) -> str:
-    """
-    Set color for all lights in a group using RGB values.
-
-    Args:
-        group_id: The ID of the group
-        red: Red value (0-255)
-        green: Green value (0-255)
-        blue: Blue value (0-255)
-
-    Returns:
-        Confirmation message
-    """
-    if not all(0 <= c <= 255 for c in (red, green, blue)):
-        return "Error: RGB values must be between 0 and 255."
-
+    """Set color for all lights in a group using RGB values."""
     bridge, _ = get_bridge_ctx(ctx)
+    return hue_lib.set_group_color_rgb_impl(group_id, red, green, blue, bridge)
 
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        # Turn on the group if it's off
-        if not group_info['state']['any_on']:
-            bridge.set_group(group_id, 'on', True)
-
-        xy = rgb_to_xy(red, green, blue)
-        bridge.set_group(group_id, 'xy', xy)
-        return f"Group {group_id} ({group_name}) color set to RGB({red}, {green}, {blue})."
-    except Exception as e:
-        logger.error(f"Error setting color for group {group_id}: {e}")
-        return f"Error: {str(e)}"
+@mcp.tool()
+def set_group_color_temperature(group_id: int, temperature: int, ctx: Context) -> str:
+    """Set the color temperature of a group (2000-6500K)."""
+    bridge, _ = get_bridge_ctx(ctx)
+    return hue_lib.set_group_color_temperature_impl(group_id, temperature, bridge)
 
 @mcp.tool()
 def set_scene(group_id: int, scene_id: str, ctx: Context) -> str:
-    """
-    Apply a scene to a group.
-
-    Args:
-        group_id: The ID of the group
-        scene_id: The ID of the scene
-
-    Returns:
-        Confirmation message
-    """
+    """Apply a scene to a group."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Verify the scene exists
-        scenes = bridge.get_scene()
-        if scene_id not in scenes:
-            return f"Error: Scene with ID {scene_id} not found."
-
-        # Get names for better feedback
-        group_name = bridge.get_group(group_id).get('name', f"Group {group_id}")
-        scene_name = scenes[scene_id].get('name', f"Scene {scene_id}")
-
-        bridge.set_group(group_id, 'scene', scene_id)
-        return f"Scene '{scene_name}' applied to group '{group_name}'."
-    except Exception as e:
-        logger.error(f"Error applying scene {scene_id} to group {group_id}: {e}")
-        return f"Error: {str(e)}"
-
-# --- Helper Tools ---
+    return hue_lib.set_scene_impl(group_id, scene_id, bridge)
 
 @mcp.tool()
 def find_light_by_name(name: str, ctx: Context) -> str:
-    """
-    Find lights by searching their names.
-
-    Args:
-        name: Partial or full name to search for
-
-    Returns:
-        JSON string containing matching lights
-    """
-    _, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Search for lights with matching names (case-insensitive)
-        name_lower = name.lower()
-        matches = {}
-
-        for light_id, light in light_info.items():
-            if name_lower in light['name'].lower():
-                matches[light_id] = {
-                    "id": light_id,
-                    "name": light['name'],
-                    "type": light['type'],
-                    "on": light['state']['on']
-                }
-
-        if not matches:
-            return f"No lights found with name containing '{name}'."
-
-        return json.dumps(matches, indent=2)
-    except Exception as e:
-        logger.error(f"Error finding lights by name '{name}': {e}")
-        return f"Error: {str(e)}"
+    """Find lights by searching their names."""
+    result = hue_lib.find_light_by_name_impl(name, get_live_info(ctx))
+    return to_json(result) if isinstance(result, dict) else str(result)
 
 @mcp.tool()
-def create_group(
-    name: str,
-    light_ids: list[int],
-    ctx: Context
-) -> str:
-    """
-    Create a new group of lights.
-
-    Args:
-        name: Name for the new group
-        light_ids: List of light IDs to include in the group
-
-    Returns:
-        Confirmation message with group ID
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate all light IDs
-        invalid_lights = [lid for lid in light_ids if not validate_light_id(lid, light_info)]
-        if invalid_lights:
-            return f"Error: Invalid light IDs: {invalid_lights}"
-
-        # Convert light IDs to strings (Hue API requirement)
-        light_id_strings = [str(lid) for lid in light_ids]
-
-        # Create the group
-        result = bridge.create_group(name, light_id_strings)
-
-        # Extract the group ID from the result
-        if 'success' in result[0]:
-            # Extract the ID from the success response
-            # Format is usually: {"success":{"id":"/groups/1"}}
-            success_path = list(result[0]['success'].values())[0]
-            group_id = success_path.split('/')[-1]
-            return f"Group '{name}' created with ID {group_id}, containing {len(light_ids)} lights."
-        else:
-            return f"Error creating group: {result}"
-    except Exception as e:
-        logger.error(f"Error creating group '{name}': {e}")
-        return f"Error: {str(e)}"
+def create_group(name: str, light_ids: list[int], ctx: Context) -> str:
+    """Create a new group of lights."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.create_group_impl(name, light_ids, bridge, info)
 
 @mcp.tool()
-def quick_scene(
-    name: str,
-    ctx: Context,
-    rgb: list[int] | None = None,
-    temperature: int | None = None,
-    brightness: int | None = None,
-    group_id: int = 0  # Default to group 0 (usually "All lights")
-) -> str:
+def quick_scene(name: str, ctx: Context, rgb: list[int] | None = None, temperature: int | None = None, brightness: int | None = None, group_id: int = 0) -> str:
+    """Turn on a group with the given brightness (0-254) and either rgb or temperature (2000-6500K).
+
+    Applies to all lights (group 0) unless group_id is given. The name is only a label;
+    nothing is saved on the bridge.
     """
-    Quickly set up a lighting scene for a group.
-
-    Args:
-        name: Name for the scene
-        rgb: Optional RGB values [r, g, b]
-        temperature: Optional color temperature (2000-6500K)
-        brightness: Optional brightness (0-254)
-        group_id: Group ID to apply settings to (default: 0, usually "All lights")
-
-    Returns:
-        Confirmation message
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        # Turn on the group
-        bridge.set_group(group_id, 'on', True)
-
-        # Apply settings
-        if brightness is not None:
-            if not 0 <= brightness <= 254:
-                return "Error: Brightness must be between 0 and 254."
-            bridge.set_group(group_id, 'bri', brightness)
-
-        if rgb is not None:
-            if not all(0 <= c <= 255 for c in rgb) or len(rgb) != 3:
-                return "Error: RGB values must be three values between 0 and 255."
-            xy = rgb_to_xy(rgb[0], rgb[1], rgb[2])
-            bridge.set_group(group_id, 'xy', xy)
-
-        if temperature is not None:
-            if not 2000 <= temperature <= 6500:
-                return "Error: Temperature must be between 2000K and 6500K."
-            # Convert temperature in K to mired
-            mired = int(1000000 / temperature)
-            bridge.set_group(group_id, 'ct', mired)
-
-        # Return a summary of what was applied
-        changes = []
-        if brightness is not None:
-            changes.append(f"brightness {brightness} ({round((brightness / 254) * 100)}%)")
-        if rgb is not None:
-            changes.append(f"color RGB({rgb[0]}, {rgb[1]}, {rgb[2]})")
-        if temperature is not None:
-            changes.append(f"temperature {temperature}K")
-
-        return f"Scene '{name}' applied to group '{group_name}' with {', '.join(changes)}."
-    except Exception as e:
-        logger.error(f"Error applying quick scene '{name}': {e}")
-        return f"Error: {str(e)}"
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.quick_scene_impl(name, bridge, info, rgb, temperature, brightness, group_id)
 
 @mcp.tool()
 def refresh_lights(ctx: Context) -> str:
-    """
-    Refresh the light information cache.
-
-    This is useful if lights have been added or removed, or if their state
-    has changed outside this application.
-
-    Returns:
-        Information about the refreshed lights
-    """
+    """Refresh the light list, e.g. after adding a light. Reading lights also does this."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Update the bridge's internal state
-        bridge.get_api()
-
-        # Update our cache
-        light_info = bridge.get_light()
-        ctx.request_context.lifespan_context.light_info = light_info
-
-        return f"Refreshed information for {len(light_info)} lights."
-    except Exception as e:
-        logger.error(f"Error refreshing lights: {e}")
-        return f"Error: {str(e)}"
+    hue_ctx = ctx.request_context.lifespan_context
+    return hue_lib.refresh_lights_impl(bridge, hue_ctx)
 
 @mcp.tool()
-def set_color_preset(
-    light_id: int,
-    preset: str,
-    ctx: Context
-) -> str:
-    """
-    Apply a color preset to a light.
-
-    Args:
-        light_id: The ID of the light
-        preset: Color preset name (warm, cool, daylight, concentration,
-                relax, reading, energize, red, green, blue, purple, orange)
-
-    Returns:
-        Confirmation message
-    """
-    # Define color presets with RGB values
-    presets = {
-        # White temperature presets
-        "warm": {"ct": 2500},  # Warm white (2500K)
-        "cool": {"ct": 4500},  # Cool white (4500K)
-        "daylight": {"ct": 6500},  # Daylight (6500K)
-
-        # Activity presets (Philips recommended settings)
-        "concentration": {"ct": 4600, "bri": 254},  # Bright cool light
-        "relax": {"ct": 2700, "bri": 144},  # Warm dimmed light
-        "reading": {"ct": 3200, "bri": 219},  # Moderate neutral light
-        "energize": {"ct": 6000, "bri": 254},  # Bright blue light
-
-        # Color presets
-        "red": {"xy": rgb_to_xy(255, 0, 0)},
-        "green": {"xy": rgb_to_xy(0, 255, 0)},
-        "blue": {"xy": rgb_to_xy(0, 0, 255)},
-        "purple": {"xy": rgb_to_xy(128, 0, 128)},
-        "orange": {"xy": rgb_to_xy(255, 165, 0)},
-    }
-
-    if preset not in presets:
-        return f"Error: Unknown preset. Available presets: {', '.join(presets.keys())}"
-
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Check capability for color temperature
-        if "ct" in presets[preset] and 'ct' not in light_info[str(light_id)]['state']:
-            return f"Error: Light {light_id} does not support color temperature."
-
-        # Check capability for xy color
-        if "xy" in presets[preset] and 'xy' not in light_info[str(light_id)]['state']:
-            return f"Error: Light {light_id} does not support color."
-
-        # Turn on the light if it's off
-        if not light_info[str(light_id)]['state']['on']:
-            bridge.set_light(light_id, 'on', True)
-
-        # Apply preset settings
-        for key, value in presets[preset].items():
-            bridge.set_light(light_id, key, value)
-
-        return f"Applied '{preset}' preset to light {light_id} ({light_info[str(light_id)]['name']})."
-    except Exception as e:
-        logger.error(f"Error applying preset '{preset}' to light {light_id}: {e}")
-        return f"Error: {str(e)}"
+def set_color_preset(light_id: int, preset: str, ctx: Context) -> str:
+    """Apply a color preset to a light: warm, cool, daylight, concentration, relax, reading,
+    energize, red, green, blue, purple, or orange."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.set_color_preset_impl(light_id, preset, bridge, info)
 
 @mcp.tool()
-def set_group_color_preset(
-    group_id: int,
-    preset: str,
-    ctx: Context
-) -> str:
-    """
-    Apply a color preset to a group.
-
-    Args:
-        group_id: The ID of the group
-        preset: Color preset name (warm, cool, daylight, concentration,
-                relax, reading, energize, red, green, blue, purple, orange)
-
-    Returns:
-        Confirmation message
-    """
-    # Define color presets with RGB values (same as in set_color_preset)
-    presets = {
-        # White temperature presets
-        "warm": {"ct": 2500},  # Warm white (2500K)
-        "cool": {"ct": 4500},  # Cool white (4500K)
-        "daylight": {"ct": 6500},  # Daylight (6500K)
-
-        # Activity presets (Philips recommended settings)
-        "concentration": {"ct": 4600, "bri": 254},  # Bright cool light
-        "relax": {"ct": 2700, "bri": 144},  # Warm dimmed light
-        "reading": {"ct": 3200, "bri": 219},  # Moderate neutral light
-        "energize": {"ct": 6000, "bri": 254},  # Bright blue light
-
-        # Color presets
-        "red": {"xy": rgb_to_xy(255, 0, 0)},
-        "green": {"xy": rgb_to_xy(0, 255, 0)},
-        "blue": {"xy": rgb_to_xy(0, 0, 255)},
-        "purple": {"xy": rgb_to_xy(128, 0, 128)},
-        "orange": {"xy": rgb_to_xy(255, 165, 0)},
-    }
-
-    if preset not in presets:
-        return f"Error: Unknown preset. Available presets: {', '.join(presets.keys())}"
-
+def set_group_color_preset(group_id: int, preset: str, ctx: Context) -> str:
+    """Apply a color preset to a group: warm, cool, daylight, concentration, relax, reading,
+    energize, red, green, blue, purple, or orange."""
     bridge, _ = get_bridge_ctx(ctx)
-
-    try:
-        # Validate group ID
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group with ID {group_id} not found."
-
-        # Get group info for name
-        group_info = bridge.get_group(group_id)
-        group_name = group_info.get('name', f"Group {group_id}")
-
-        # Turn on the group if it's off
-        if not group_info['state']['any_on']:
-            bridge.set_group(group_id, 'on', True)
-
-        # Apply preset settings
-        for key, value in presets[preset].items():
-            bridge.set_group(group_id, key, value)
-
-        return f"Applied '{preset}' preset to group '{group_name}'."
-    except Exception as e:
-        logger.error(f"Error applying preset '{preset}' to group {group_id}: {e}")
-        return f"Error: {str(e)}"
+    return hue_lib.set_group_color_preset_impl(group_id, preset, bridge)
 
 @mcp.tool()
 def alert_light(light_id: int, ctx: Context) -> str:
-    """
-    Make a light flash briefly to identify it.
-
-    Args:
-        light_id: The ID of the light to alert
-
-    Returns:
-        Confirmation message
-    """
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Use the alert feature of Hue lights
-        bridge.set_light(light_id, 'alert', 'select')
-
-        return f"Light {light_id} ({light_info[str(light_id)]['name']}) alerted with a brief flash."
-    except Exception as e:
-        logger.error(f"Error alerting light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    """Make a light flash briefly."""
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.alert_light_impl(light_id, bridge, info)
 
 @mcp.tool()
 def set_light_effect(light_id: int, effect: str, ctx: Context) -> str:
+    """Set a dynamic effect on a light, such as candle, fire, or colorloop.
+
+    Effects vary by light: use a name from that light's supported_effects in
+    get_all_lights, or "none" to stop the running effect.
     """
-    Set a dynamic effect on a light.
-
-    Args:
-        light_id: The ID of the light
-        effect: Effect type ('none' or 'colorloop')
-
-    Returns:
-        Confirmation message
-    """
-    # Validate effect type
-    valid_effects = ['none', 'colorloop']
-    if effect not in valid_effects:
-        return f"Error: Effect must be one of: {', '.join(valid_effects)}"
-
-    bridge, light_info = get_bridge_ctx(ctx)
-
-    try:
-        # Validate light ID
-        if not validate_light_id(light_id, light_info):
-            return f"Error: Light with ID {light_id} not found."
-
-        # Check if light supports color (needed for effects)
-        if 'xy' not in light_info[str(light_id)]['state']:
-            return f"Error: Light {light_id} ({light_info[str(light_id)]['name']}) does not support color effects."
-
-        # Turn on the light if it's off
-        if not light_info[str(light_id)]['state']['on']:
-            bridge.set_light(light_id, 'on', True)
-
-        bridge.set_light(light_id, 'effect', effect)
-
-        effect_name = "color loop" if effect == "colorloop" else "no effect"
-        return f"Set {effect_name} on light {light_id} ({light_info[str(light_id)]['name']})."
-    except Exception as e:
-        logger.error(f"Error setting effect {effect} on light {light_id}: {e}")
-        return f"Error: {str(e)}"
+    bridge, info = get_bridge_ctx(ctx)
+    return hue_lib.set_light_effect_impl(light_id, effect, bridge, info)
 
 # --- Prompts ---
 
 @mcp.prompt()
 def control_lights() -> str:
-    """
-    A prompt for controlling lights with natural language.
-    """
+    """A prompt for controlling lights with natural language."""
     return """
 You are connected to a Philips Hue lighting system. I want to control my lights using natural language.
 Please help me interpret my requests and use the appropriate tools to control my lighting.
 
-First, if needed, retrieve information about my lights using the resources: hue://lights and hue://groups.
+First, if needed, retrieve information about my lights using the get_all_lights and get_all_groups tools.
 Then, use the appropriate tools to control the lights based on my request.
 
 For example:
@@ -1258,9 +250,6 @@ Please confirm each action you take and provide feedback on the results.
 
 @mcp.prompt()
 def create_mood() -> str:
-    """
-    A prompt for setting up mood lighting.
-    """
     return """
 You are connected to my Philips Hue lighting system. I want to create mood lighting for a specific activity
 or atmosphere. Please help me set up the perfect lighting environment.
@@ -1279,9 +268,6 @@ After implementing, summarize what you've done and ask if I'd like to make adjus
 
 @mcp.prompt()
 def light_schedule() -> str:
-    """
-    A prompt for explaining how to set up lighting schedules.
-    """
     return """
 I'd like to understand how to set up scheduled lighting with my Philips Hue system.
 Please explain the options available for scheduling automatic lighting changes,
@@ -1300,7 +286,6 @@ for typical home use.
 
 if __name__ == "__main__":
     import argparse
-
     import uvicorn
 
     parser = argparse.ArgumentParser(description="Philips Hue MCP Server")
@@ -1316,6 +301,7 @@ if __name__ == "__main__":
     # Set up logging level
     log_level = getattr(logging, args.log_level.upper())
     logging.getLogger("hue-mcp").setLevel(log_level)
+    logging.getLogger("hue-lib").setLevel(log_level)
 
     if args.sse:
         print(f"Starting Philips Hue MCP Server on {args.host}:{args.port}")
@@ -1323,9 +309,6 @@ if __name__ == "__main__":
 
         # Get the underlying Starlette app
         app = mcp.sse_app()
-
-        # Add health check/probe endpoints for clients like OpenWebUI that use POST for validation
-        from starlette.responses import JSONResponse
 
         async def handle_probe(request):
             return JSONResponse({"status": "ok", "message": "MCP Server Running"})
@@ -1341,13 +324,14 @@ if __name__ == "__main__":
             log_level=args.log_level
         )
     else:
-        print("Starting Philips Hue MCP Server in stdio mode")
-        print("Press Ctrl+C to stop the server")
+        # stdout carries the MCP protocol in this mode, so keep messages off it.
+        print("Starting Philips Hue MCP Server in stdio mode", file=sys.stderr)
+        print("Press Ctrl+C to stop the server", file=sys.stderr)
 
         try:
             mcp.run(transport='stdio')
         except KeyboardInterrupt:
-            print("\nServer stopped.")
+            print("\nServer stopped.", file=sys.stderr)
             logging.shutdown()
             sys.exit(0)
         except Exception as e:
