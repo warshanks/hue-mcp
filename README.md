@@ -29,7 +29,7 @@ Now supports **multiple homes/bridges** with automatic subnet detection!
   - [Examples](#examples)
     - [Controlling Single Lights](#controlling-single-lights)
     - [Working with Groups](#working-with-groups)
-    - [Creating Scenes](#creating-scenes)
+    - [Applying Scenes](#applying-scenes)
   - [Advanced Options](#advanced-options)
     - [Multi-Bridge Support](#multi-bridge-support)
     - [Command Line Arguments](#command-line-arguments)
@@ -49,8 +49,7 @@ This server leverages the Model Context Protocol (MCP) to provide a seamless int
 
 - **Complete Light Control**: Turn on/off, adjust brightness, change colors, set color temperature
 - **Comprehensive Group Management**: Control multiple lights together, create custom groups
-- **Scene Handling**: Apply existing scenes, create quick custom lighting scenes
-- **Activity-Based Presets**: Ready-made settings for reading, relaxation, concentration, and more
+- **Scene Handling**: Apply the scenes saved in the Hue app by name
 - **Special Effects**: Discover and apply the dynamic effects each light supports, such as candle, fire, sparkle, and color loop
 - **Multi-Home Support**: Automatically detects network changes and switches to the appropriate Hue Bridge configuration
 - **Natural Language Control**: Specialized prompts for lighting control through conversation
@@ -193,30 +192,15 @@ After updating the configuration, restart Claude Desktop for the changes to take
 
 | Tool | Description |
 |------|-------------|
-| `get_all_lights` | Get information about all lights, including the effects each supports |
-| `get_light` | Get detailed information about a specific light |
-| `get_all_groups` | Get information about all light groups |
-| `get_group` | Get information about a specific group |
-| `get_all_scenes` | Get information about all scenes |
-| `turn_on_light` | Turn on a specific light |
-| `turn_off_light` | Turn off a specific light |
-| `set_brightness` | Adjust light brightness (1-100%) |
-| `set_color_rgb` | Set light color using RGB values |
-| `set_color_temperature` | Set light color temperature (2000-6500K) |
-| `turn_on_group` | Turn on all lights in a group |
-| `turn_off_group` | Turn off all lights in a group |
-| `set_group_brightness` | Adjust group brightness (1-100%) |
-| `set_group_color_rgb` | Set color for all lights in a group |
-| `set_group_color_temperature` | Set color temperature for a group (2000-6500K) |
-| `set_scene` | Apply a scene to a group |
-| `find_light_by_name` | Search for lights by name |
+| `get_lights` | List all lights and groups, with each light's state and the effects it supports |
+| `set_light` | Change a light: on/off, brightness (1-100%), color temperature (2000-6500K), RGB color, effect |
+| `set_group` | Change a group the same way, except effects; group 0 is every light |
+| `get_scenes` | List the scene names saved for each group |
+| `set_scene` | Apply one of a group's scenes by name |
 | `create_group` | Create a new light group |
-| `quick_scene` | Set brightness and color for a group, or all lights by default, in one step |
-| `refresh_lights` | Re-read the light list (reading lights also does this) |
-| `set_color_preset` | Apply a color preset to a light (warm, cool, daylight, concentration, relax, reading, energize, red, green, blue, purple, orange) |
-| `set_group_color_preset` | Apply one of the same presets to a group |
 | `alert_light` | Make a light flash briefly |
-| `set_light_effect` | Set any effect the light supports (candle, fire, colorloop, ...), or `none` to stop |
+
+`hue_api.py` offers the same tools as REST endpoints; see `/docs` on that server.
 
 ### Prompts
 
@@ -232,39 +216,36 @@ After updating the configuration, restart Claude Desktop for the changes to take
 
 ```python
 # Turn on a light
-turn_on_light(1)
+set_light(1, on=True)
 
-# Set a light to 50% brightness
-set_brightness(1, 50)
+# Set a light to 50% warm white
+set_light(1, brightness=50, temperature=2700)
 
 # Change a light color to purple
-set_color_rgb(1, 128, 0, 128)
+set_light(1, rgb=[128, 0, 128])
 
-# Set reading mode
-set_color_preset(1, "reading")
+# Start a candle effect, then stop it
+set_light(1, effect="candle")
+set_light(1, effect="none")
 ```
 
 ### Working with Groups
 
 ```python
 # Turn off all lights in living room (group 2)
-turn_off_group(2)
+set_group(2, on=False)
+
+# Dim every light in the home
+set_group(0, brightness=10)
 
 # Create a new group
 create_group("Bedroom", [3, 4, 5])
-
-# Set all kitchen lights to energizing mode
-set_group_color_preset(3, "energize")
 ```
 
-### Creating Scenes
+### Applying Scenes
 
 ```python
-# Apply an existing scene
-set_scene(2, "abc123")  # Group 2, scene ID abc123
-
-# Create a quick relaxing scene for the living room
-quick_scene("Evening Relaxation", group_id=2, rgb=[255, 147, 41], brightness=47)
+set_scene(2, "Relax")
 ```
 
 ## Advanced Options
@@ -334,7 +315,7 @@ uv run python hue_server.py --log-level debug
      ```
 
 - **Connection issues**: Delete `~/.hue-mcp/config.json` and restart the server to trigger a fresh discovery and authentication process.
-- **New light not found**: Use the `refresh_lights` tool to pick up lights added since the server started.
+- **New light not found**: Ask for the list of lights. Reading it picks up lights added since the server started.
 - **Groups or scenes not showing up**: Restart the bridge and server to sync all data.
 
 ## How It Works

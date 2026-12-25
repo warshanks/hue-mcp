@@ -12,6 +12,7 @@ import json
 import logging
 import sys
 from contextlib import asynccontextmanager
+from inspect import getdoc
 
 from mcp.server.fastmcp import Context, FastMCP
 import uvicorn
@@ -59,174 +60,54 @@ def get_bridge_ctx(ctx: Context) -> tuple[hue_lib.Bridge, dict]:
 def get_live_info(ctx: Context) -> dict:
     """Re-read the lights so reads reflect changes made by the Hue app, switches, etc."""
     hue_ctx: hue_lib.HueContext = ctx.request_context.lifespan_context
-    hue_lib.refresh_lights_impl(hue_ctx.bridge, hue_ctx)
+    hue_ctx.light_info = hue_lib.fetch_light_info(hue_ctx.bridge)
     return hue_ctx.light_info
 
-def to_json(data) -> str:
-    """Readably format JSON."""
-    return json.dumps(data, indent=2)
+def to_text(result: dict | str) -> str:
+    """Format a result compactly, since the model pays for every character."""
+    if isinstance(result, str):
+        return result
+    return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
 
 # --- Tools ---
 
-@mcp.tool()
-def get_all_lights(ctx: Context) -> str:
-    """Get information about all lights connected to the Hue bridge, including the
-    running effect and the supported_effects that set_light_effect accepts for each.
-    Brightness is a percentage."""
-    result = hue_lib.get_all_lights_impl(get_live_info(ctx))
-    return to_json(result)
-
-@mcp.tool()
-def get_light(light_id: int, ctx: Context) -> str:
-    """Get detailed information about a specific light. Brightness is a percentage."""
-    result = hue_lib.get_light_impl(light_id, get_live_info(ctx))
-    return to_json(result) if isinstance(result, dict) else str(result)
-
-@mcp.tool()
-def get_all_groups(ctx: Context) -> str:
-    """Get information about all light groups. Group 0, all lights, is not listed but always works."""
+@mcp.tool(description=getdoc(hue_lib.get_lights_impl))
+def get_lights(ctx: Context) -> str:
     bridge, _ = get_bridge_ctx(ctx)
-    result = hue_lib.get_all_groups_impl(bridge)
-    return to_json(result) if isinstance(result, dict) else str(result)
+    return to_text(hue_lib.get_lights_impl(bridge, get_live_info(ctx)))
 
-@mcp.tool()
-def get_group(group_id: int, ctx: Context) -> str:
-    """Get information about a specific light group. Brightness is a percentage."""
-    bridge, _ = get_bridge_ctx(ctx)
-    result = hue_lib.get_group_impl(group_id, bridge)
-    return to_json(result) if isinstance(result, dict) else str(result)
-
-@mcp.tool()
-def get_all_scenes(ctx: Context) -> str:
-    """Get information about all scenes."""
-    bridge, _ = get_bridge_ctx(ctx)
-    result = hue_lib.get_all_scenes_impl(bridge)
-    return to_json(result) if isinstance(result, dict) else str(result)
-
-@mcp.tool()
-def turn_on_light(light_id: int, ctx: Context) -> str:
-    """Turn on a specific light by ID."""
+@mcp.tool(description=getdoc(hue_lib.set_light_impl))
+def set_light(light_id: int, ctx: Context, on: bool | None = None, brightness: int | None = None,
+              temperature: int | None = None, rgb: list[int] | None = None,
+              effect: str | None = None) -> str:
     bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.turn_on_light_impl(light_id, bridge, info)
+    return hue_lib.set_light_impl(bridge, info, light_id, on, brightness, temperature, rgb, effect)
 
-@mcp.tool()
-def turn_off_light(light_id: int, ctx: Context) -> str:
-    """Turn off a specific light by ID."""
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.turn_off_light_impl(light_id, bridge, info)
-
-@mcp.tool()
-def set_brightness(light_id: int, brightness: int, ctx: Context) -> str:
-    """Set the brightness of a light (1-100%)."""
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.set_brightness_impl(light_id, brightness, bridge, info)
-
-@mcp.tool()
-def set_color_rgb(light_id: int, red: int, green: int, blue: int, ctx: Context) -> str:
-    """Set light color using RGB values (0-255)."""
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.set_color_rgb_impl(light_id, red, green, blue, bridge, info)
-
-@mcp.tool()
-def set_color_temperature(light_id: int, temperature: int, ctx: Context) -> str:
-    """Set the color temperature of a light (2000-6500K)."""
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.set_color_temperature_impl(light_id, temperature, bridge, info)
-
-@mcp.tool()
-def turn_on_group(group_id: int, ctx: Context) -> str:
-    """Turn on all lights in a specific group."""
+@mcp.tool(description=getdoc(hue_lib.set_group_impl))
+def set_group(group_id: int, ctx: Context, on: bool | None = None, brightness: int | None = None,
+              temperature: int | None = None, rgb: list[int] | None = None) -> str:
     bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.turn_on_group_impl(group_id, bridge)
+    return hue_lib.set_group_impl(bridge, group_id, on, brightness, temperature, rgb)
 
-@mcp.tool()
-def turn_off_group(group_id: int, ctx: Context) -> str:
-    """Turn off all lights in a specific group."""
+@mcp.tool(description=getdoc(hue_lib.get_scenes_impl))
+def get_scenes(ctx: Context) -> str:
     bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.turn_off_group_impl(group_id, bridge)
+    return to_text(hue_lib.get_scenes_impl(bridge))
 
-@mcp.tool()
-def set_group_brightness(group_id: int, brightness: int, ctx: Context) -> str:
-    """Set the brightness of all lights in a group (1-100%)."""
+@mcp.tool(description=getdoc(hue_lib.set_scene_impl))
+def set_scene(group_id: int, scene: str, ctx: Context) -> str:
     bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.set_group_brightness_impl(group_id, brightness, bridge)
+    return hue_lib.set_scene_impl(bridge, group_id, scene)
 
-@mcp.tool()
-def set_group_color_rgb(group_id: int, red: int, green: int, blue: int, ctx: Context) -> str:
-    """Set color for all lights in a group using RGB values."""
-    bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.set_group_color_rgb_impl(group_id, red, green, blue, bridge)
-
-@mcp.tool()
-def set_group_color_temperature(group_id: int, temperature: int, ctx: Context) -> str:
-    """Set the color temperature of a group (2000-6500K)."""
-    bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.set_group_color_temperature_impl(group_id, temperature, bridge)
-
-@mcp.tool()
-def set_scene(group_id: int, scene_id: str, ctx: Context) -> str:
-    """Apply a scene to a group."""
-    bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.set_scene_impl(group_id, scene_id, bridge)
-
-@mcp.tool()
-def find_light_by_name(name: str, ctx: Context) -> str:
-    """Find lights by searching their names."""
-    result = hue_lib.find_light_by_name_impl(name, get_live_info(ctx))
-    return to_json(result) if isinstance(result, dict) else str(result)
-
-@mcp.tool()
+@mcp.tool(description=getdoc(hue_lib.create_group_impl))
 def create_group(name: str, light_ids: list[int], ctx: Context) -> str:
-    """Create a new group of lights."""
     bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.create_group_impl(name, light_ids, bridge, info)
+    return hue_lib.create_group_impl(bridge, info, name, light_ids)
 
-@mcp.tool()
-def quick_scene(name: str, ctx: Context, rgb: list[int] | None = None, temperature: int | None = None, brightness: int | None = None, group_id: int = 0) -> str:
-    """Turn on a group with the given brightness (1-100%) and either rgb or temperature (2000-6500K).
-
-    Applies to all lights (group 0) unless group_id is given. The name is only a label;
-    nothing is saved on the bridge.
-    """
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.quick_scene_impl(name, bridge, info, rgb, temperature, brightness, group_id)
-
-@mcp.tool()
-def refresh_lights(ctx: Context) -> str:
-    """Refresh the light list, e.g. after adding a light. Reading lights also does this."""
-    bridge, _ = get_bridge_ctx(ctx)
-    hue_ctx = ctx.request_context.lifespan_context
-    return hue_lib.refresh_lights_impl(bridge, hue_ctx)
-
-@mcp.tool()
-def set_color_preset(light_id: int, preset: str, ctx: Context) -> str:
-    """Apply a color preset to a light: warm, cool, daylight, concentration, relax, reading,
-    energize, red, green, blue, purple, or orange."""
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.set_color_preset_impl(light_id, preset, bridge, info)
-
-@mcp.tool()
-def set_group_color_preset(group_id: int, preset: str, ctx: Context) -> str:
-    """Apply a color preset to a group: warm, cool, daylight, concentration, relax, reading,
-    energize, red, green, blue, purple, or orange."""
-    bridge, _ = get_bridge_ctx(ctx)
-    return hue_lib.set_group_color_preset_impl(group_id, preset, bridge)
-
-@mcp.tool()
+@mcp.tool(description=getdoc(hue_lib.alert_light_impl))
 def alert_light(light_id: int, ctx: Context) -> str:
-    """Make a light flash briefly."""
     bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.alert_light_impl(light_id, bridge, info)
-
-@mcp.tool()
-def set_light_effect(light_id: int, effect: str, ctx: Context) -> str:
-    """Set a dynamic effect on a light, such as candle, fire, or colorloop.
-
-    Effects vary by light: use a name from that light's supported_effects in
-    get_all_lights, or "none" to stop the running effect.
-    """
-    bridge, info = get_bridge_ctx(ctx)
-    return hue_lib.set_light_effect_impl(light_id, effect, bridge, info)
+    return hue_lib.alert_light_impl(bridge, info, light_id)
 
 # --- Prompts ---
 
@@ -237,13 +118,12 @@ def control_lights() -> str:
 You are connected to a Philips Hue lighting system. I want to control my lights using natural language.
 Please help me interpret my requests and use the appropriate tools to control my lighting.
 
-First, if needed, retrieve information about my lights using the get_all_lights and get_all_groups tools.
+First, if needed, retrieve information about my lights using the get_lights tool.
 Then, use the appropriate tools to control the lights based on my request.
 
 For example:
 - Turn on or off specific lights or groups
 - Change brightness or color
-- Apply presets for different activities
 - Set scenes or effects
 
 Please confirm each action you take and provide feedback on the results.
@@ -261,7 +141,7 @@ Then, suggest and implement a lighting setup based on my mood or activity reques
 Consider:
 - Appropriate brightness levels for the activity
 - Color temperature or colors that match the mood
-- Using preset scenes or creating custom settings
+- Using saved scenes or creating custom settings
 - Grouping lights appropriately
 
 After implementing, summarize what you've done and ask if I'd like to make adjustments.

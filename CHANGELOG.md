@@ -8,18 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- **BREAKING**: Brightness is now a percentage (1-100) everywhere instead of the bridge's 0-254 scale. `get_light` and `get_group` return it as `brightness` in place of the raw `bri`. Setting 0 is rejected, because the bridge treats it as the dimmest level rather than off
+- **BREAKING**: Consolidated 24 tools into 7: `get_lights`, `set_light`, `set_group`, `get_scenes`, `set_scene`, `create_group` and `alert_light`. The OpenAPI server's endpoints changed to match and take JSON bodies
+- **BREAKING**: Brightness is a percentage (1-100) instead of the bridge's 0-254 scale. 0 is rejected, because it would leave the light on at its dimmest level
+- `set_light` and `set_group` apply several settings at once, such as brightness and color
+- Reads show the current color, as RGB or kelvin, and leave out details that don't help control a light
+- Scenes are listed and applied by name instead of by ID, without the ones apps create for their own use
+- Results are compact JSON
+
+### Removed
+- Color presets (warm, relax, reading, ...). Use a color temperature, an RGB color or a saved scene
+- `quick_scene`, which `set_group` replaces, and `find_light_by_name` and `refresh_lights`, which `get_lights` replaces
 
 ### Fixed
 - Effects that exist only in the Hue v2 API (candle, fire, prism, sparkle, opal, glisten, ...) are now listed per light and can be applied; previously only `colorloop` was accepted
 - The running effect is now reported correctly instead of always showing `none` for v2 effects
-- Color temperature presets (warm, cool, relax, reading, ...) sent Kelvin where the bridge expects mireds
 - Tools reported success even when the bridge rejected the change or could not be reached
 - Light reads returned the state from server startup; they now query the bridge
 - Changes failed on lights switched off since the server last read them
-- Group 0 (all lights) was rejected, so `quick_scene` always failed with its default group
-- `quick_scene` turned lights on before rejecting invalid values
-- Preset tools did not tell the model which presets exist
+- Group 0 (all lights) was rejected
 - The bridge's app key was written to the logs on every start
 - Startup messages could corrupt the MCP stream in stdio mode when stdout is unbuffered
 - The `control_lights` prompt and README referred to `hue://` resources that do not exist

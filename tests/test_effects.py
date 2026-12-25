@@ -47,10 +47,13 @@ class FakeBridge:
         light = lights[str(light_id)]
         return light["state"][parameter] if parameter else light
 
+    def get_group(self):
+        return {}
+
     def set_light(self, light_id, parameter, value=None):
         data = parameter if isinstance(parameter, dict) else {parameter: value}
         self.writes.append(("v1", data))
-        if not data.get("on", self.on):
+        if not data.get("on", self.on) and set(data) != {"on"}:
             return [[{"error": {"type": 201, "description": "device is set to off"}}]]
         self.on = data.get("on", self.on)
         self.v1_effect = data.get("effect", self.v1_effect)
@@ -92,65 +95,58 @@ def make_bridge(monkeypatch):
     return make
 
 
+def read_lights(bridge):
+    return hue_lib.get_lights_impl(bridge, hue_lib.fetch_light_info(bridge))["lights"]
+
+
 # --- Discovery ---
 
 @pytest.mark.parametrize("legacy_v2", [False, True])
 def test_light_info_lists_effects_from_both_apis(make_bridge, legacy_v2):
-    info = hue_lib.fetch_light_info(make_bridge(legacy_v2=legacy_v2))
-    lights = hue_lib.get_all_lights_impl(info)
+    lights = read_lights(make_bridge(legacy_v2=legacy_v2))
     assert lights["1"]["supported_effects"] == [
         "candle", "fire", "prism", "sparkle", "opal", "glisten", "colorloop"]
-    assert lights["2"]["supported_effects"] == []
+    assert "supported_effects" not in lights["2"]
 
 
 @pytest.mark.parametrize("legacy_v2", [False, True])
 def test_running_v2_effect_is_reported_even_though_v1_says_none(make_bridge, legacy_v2):
-    info = hue_lib.fetch_light_info(make_bridge(v2_effect="fire", legacy_v2=legacy_v2))
-    assert hue_lib.get_all_lights_impl(info)["1"]["effect"] == "fire"
-    assert hue_lib.get_light_impl(1, info)["state"]["effect"] == "fire"
+    assert read_lights(make_bridge(v2_effect="fire", legacy_v2=legacy_v2))["1"]["effect"] == "fire"
 
 
 def test_running_colorloop_is_reported(make_bridge):
-    info = hue_lib.fetch_light_info(make_bridge(v1_effect="colorloop"))
-    assert hue_lib.get_all_lights_impl(info)["1"]["effect"] == "colorloop"
+    assert read_lights(make_bridge(v1_effect="colorloop"))["1"]["effect"] == "colorloop"
+
+
+def test_effect_is_left_out_when_none_is_running(make_bridge):
+    assert "effect" not in read_lights(make_bridge())["1"]
 
 
 def test_bridge_without_v2_still_offers_colorloop(make_bridge):
     bridge = make_bridge()
     bridge.v2_error = OSError("connection refused")
-    info = hue_lib.fetch_light_info(bridge)
-    assert hue_lib.get_all_lights_impl(info)["1"]["supported_effects"] == ["colorloop"]
-
-
-def test_refresh_picks_up_effect_changed_elsewhere(make_bridge):
-    bridge = make_bridge()
-    context = hue_lib.HueContext(bridge=bridge, light_info=hue_lib.fetch_light_info(bridge))
-    bridge.v2_effect = "opal"
-    hue_lib.refresh_lights_impl(bridge, context)
-    assert hue_lib.get_all_lights_impl(context.light_info)["1"]["effect"] == "opal"
+    assert read_lights(bridge)["1"]["supported_effects"] == ["colorloop"]
 
 
 # --- Applying ---
 
-def set_effect(bridge, effect, light_id=1):
+def set_effect(bridge, effect, light_id=1, **settings):
     info = hue_lib.fetch_light_info(bridge)
-    return hue_lib.set_light_effect_impl(light_id, effect, bridge, info), info
+    return hue_lib.set_light_impl(bridge, info, light_id, effect=effect, **settings)
 
 
 @pytest.mark.parametrize("legacy_v2", [False, True])
 def test_applies_v2_effect(make_bridge, legacy_v2):
     bridge = make_bridge(legacy_v2=legacy_v2)
-    result, info = set_effect(bridge, "candle")
-    assert "Error" not in result
+    assert "candle" in set_effect(bridge, "candle")
     assert bridge.v2_effect == "candle"
-    assert info["1"]["state"]["effect"] == "candle"
 
 
 def test_v2_effect_turns_light_on_even_if_cache_is_stale(make_bridge):
     bridge = make_bridge(on=True)
     info = hue_lib.fetch_light_info(bridge)
     bridge.on = False
-    hue_lib.set_light_effect_impl(1, "fire", bridge, info)
+    hue_lib.set_light_impl(bridge, info, 1, effect="fire")
     assert bridge.on is True
 
 
@@ -162,7 +158,7 @@ def test_v2_effect_replaces_running_colorloop(make_bridge):
 
 def test_colorloop_replaces_running_v2_effect(make_bridge):
     bridge = make_bridge(v2_effect="fire")
-    result, _ = set_effect(bridge, "colorloop")
+    result = set_effect(bridge, "colorloop")
     assert "Error" not in result
     assert (bridge.v1_effect, bridge.v2_effect) == ("colorloop", "no_effect")
 
@@ -170,22 +166,21 @@ def test_colorloop_replaces_running_v2_effect(make_bridge):
 @pytest.mark.parametrize("running", [{"v1_effect": "colorloop"}, {"v2_effect": "fire"}])
 def test_none_stops_effect_from_either_api(make_bridge, running):
     bridge = make_bridge(**running)
-    result, info = set_effect(bridge, "none")
+    result = set_effect(bridge, "none")
     assert "Error" not in result
     assert (bridge.v1_effect, bridge.v2_effect) == ("none", "no_effect")
-    assert info["1"]["state"]["effect"] == "none"
 
 
 def test_none_leaves_an_off_light_off(make_bridge):
     bridge = make_bridge(on=False)
-    result, _ = set_effect(bridge, "none")
+    result = set_effect(bridge, "none")
     assert "Error" not in result
     assert bridge.on is False
 
 
 def test_unsupported_effect_names_the_valid_ones(make_bridge):
     bridge = make_bridge()
-    result, _ = set_effect(bridge, "underwater")
+    result = set_effect(bridge, "underwater")
     assert result.startswith("Error")
     assert "candle" in result and "colorloop" in result and "none" in result
     assert bridge.writes == []
@@ -193,7 +188,7 @@ def test_unsupported_effect_names_the_valid_ones(make_bridge):
 
 def test_light_without_effects_is_rejected(make_bridge):
     bridge = make_bridge()
-    result, _ = set_effect(bridge, "candle", light_id=2)
+    result = set_effect(bridge, "candle", light_id=2)
     assert result.startswith("Error")
     assert bridge.writes == []
 
@@ -202,10 +197,37 @@ def test_bridge_failure_is_reported_not_claimed_as_success(make_bridge):
     bridge = make_bridge()
     info = hue_lib.fetch_light_info(bridge)
     bridge.v2_error = RuntimeError("bridge said no")
-    result = hue_lib.set_light_effect_impl(1, "fire", bridge, info)
+    result = hue_lib.set_light_impl(bridge, info, 1, effect="fire")
     assert result.startswith("Error")
     assert "bridge said no" in result
-    assert info["1"]["state"]["effect"] == "none"
+
+
+def test_brightness_is_set_before_the_effect_starts(make_bridge):
+    bridge = make_bridge()
+    result = set_effect(bridge, "candle", brightness=30)
+    assert "30%" in result and "candle" in result
+    assert [api for api, _ in bridge.writes] == ["v1", "v2"]
+
+
+def test_color_is_set_after_the_effect_stops(make_bridge):
+    bridge = make_bridge(v2_effect="fire")
+    assert "Error" not in set_effect(bridge, "none", rgb=[255, 0, 0])
+    assert [api for api, _ in bridge.writes] == ["v2", "v1"]
+
+
+@pytest.mark.parametrize("effect, settings", [("candle", {"brightness": 0}), ("underwater", {"brightness": 30})])
+def test_one_invalid_setting_stops_the_whole_change(make_bridge, effect, settings):
+    bridge = make_bridge()
+    assert set_effect(bridge, effect, **settings).startswith("Error")
+    assert bridge.writes == []
+
+
+def test_turning_off_can_also_stop_the_effect_but_not_start_one(make_bridge):
+    bridge = make_bridge(v2_effect="fire")
+    assert set_effect(bridge, "candle", on=False).startswith("Error")
+    assert bridge.writes == []
+    assert "Error" not in set_effect(bridge, "none", on=False)
+    assert (bridge.on, bridge.v2_effect) == (False, "no_effect")
 
 
 # --- v2 transport ---

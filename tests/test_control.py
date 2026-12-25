@@ -3,6 +3,7 @@
 FakeBridge enforces the v1 rules the real bridge does: ct is in mireds (153-500), and
 a light that is off rejects changes unless the same request turns it on.
 """
+import json
 import logging
 import os
 import re
@@ -14,8 +15,10 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import hue_lib
 
-KELVIN_PRESETS = {"warm": 2500, "cool": 4500, "daylight": 6500, "concentration": 4600,
-                  "relax": 2700, "reading": 3200, "energize": 6000}
+
+def scene(name, group="5", recycle=False):
+    kind = {"type": "GroupScene", "group": group} if group else {"type": "LightScene"}
+    return {"name": name, "lights": ["1"], "owner": "some-app-id", "recycle": recycle, **kind}
 
 
 class FakeBridge:
@@ -24,9 +27,16 @@ class FakeBridge:
 
     def __init__(self, on=(True, True)):
         self.lights = {
-            str(i): {"name": f"Lamp {i}", "type": "Extended color light",
-                     "state": {"on": is_on, "bri": 100, "xy": [0.5, 0.4], "ct": 300}}
+            str(i): {"name": f"Lamp {i}", "type": "Extended color light", "swversion": "1.116.12",
+                     "state": {"on": is_on, "bri": 100, "xy": [0.5, 0.4], "ct": 300,
+                               "colormode": "xy", "reachable": True}}
             for i, is_on in enumerate(on, start=1)
+        }
+        self.scenes = {
+            "abc": scene("Relax"),
+            "def": scene("Arctic aurora"),
+            "ghi": scene("Everywhere", group=None),
+            "jkl": scene("HueEssentialsEffect", group=None, recycle=True),
         }
         self.writes = []
         self.offline = False
@@ -37,6 +47,9 @@ class FakeBridge:
         if not data.get("on", light["state"]["on"]) and set(data) != {"on"}:
             return {"error": {"type": 201, "description": "device is set to off"}}
         light["state"].update(data)
+        for mode in ("xy", "ct"):
+            if mode in data:
+                light["state"]["colormode"] = mode
         return {"success": data}
 
     def _write(self, parameter, value):
@@ -56,9 +69,7 @@ class FakeBridge:
     def get_group(self, group_id=None):
         on = [light["state"]["on"] for light in self.lights.values()]
         state = {"any_on": any(on), "all_on": all(on)}
-        action = {k: v for k, v in self.lights["1"]["state"].items() if k in ("on", "bri")}
-        room = {"name": "Room", "type": "Room", "lights": list(self.lights), "state": state,
-                "action": action}
+        room = {"name": "Room", "type": "Room", "lights": list(self.lights), "state": state}
         if group_id is None:
             return {"5": room}  # Like the real bridge, group 0 is not listed...
         return {**room, "name": "Group 0"} if group_id == 0 else room  # ...but is readable
@@ -70,9 +81,12 @@ class FakeBridge:
         lit = [light for light in self.lights.values() if light["state"]["on"]]
         return [[self._apply(light, data) for light in lit]]
 
+    def create_group(self, name, lights):
+        self._write("create", (name, lights))
+        return [{"success": {"id": "/groups/7"}}]
+
     def get_scene(self):
-        return {"abc": {"name": "Relax", "type": "GroupScene", "group": "5",
-                        "lights": ["1"], "owner": "some-app-id"}}
+        return self.scenes
 
 
 @pytest.fixture(autouse=True)
@@ -84,212 +98,246 @@ def states(bridge):
     return [light["state"] for light in bridge.lights.values()]
 
 
-# --- Presets ---
+def set_light(bridge, light_id=1, **settings):
+    return hue_lib.set_light_impl(bridge, bridge.get_light(), light_id, **settings)
 
-@pytest.mark.parametrize("preset, kelvin", KELVIN_PRESETS.items())
-def test_presets_send_color_temperature_in_mireds(preset, kelvin):
+
+def set_group(bridge, group_id=5, **settings):
+    return hue_lib.set_group_impl(bridge, group_id, **settings)
+
+
+both_setters = pytest.mark.parametrize("change", [set_light, set_group])
+
+
+def read_light(bridge, light_id="1"):
+    return hue_lib.get_lights_impl(bridge, bridge.get_light())["lights"][light_id]
+
+
+# --- Changing lights and groups ---
+
+@both_setters
+def test_several_settings_apply_in_one_request(change):
     bridge = FakeBridge()
-    assert "Error" not in hue_lib.set_color_preset_impl(1, preset, bridge, bridge.get_light())
-    assert states(bridge)[0]["ct"] == pytest.approx(1_000_000 / kelvin, abs=1)
-    assert "Error" not in hue_lib.set_group_color_preset_impl(5, preset, bridge)
-    assert states(bridge)[1]["ct"] == pytest.approx(1_000_000 / kelvin, abs=1)
+    result = change(bridge, brightness=40, temperature=2700)
+    assert "40%" in result and "2700K" in result
+    assert len(bridge.writes) == 1
+    assert (states(bridge)[0]["bri"], states(bridge)[0]["ct"]) == (102, 370)
 
 
-def test_unknown_preset_names_the_valid_ones():
+@both_setters
+def test_on_and_off(change):
+    bridge = FakeBridge(on=(True, True))
+    assert "off" in change(bridge, on=False)
+    assert states(bridge)[0]["on"] is False
+    assert "on" in change(bridge, on=True)
+    assert states(bridge)[0]["on"] is True
+
+
+@both_setters
+@pytest.mark.parametrize("settings", [
+    {},
+    {"brightness": -1}, {"brightness": 101}, {"brightness": 254},
+    {"temperature": 9}, {"temperature": 0}, {"temperature": 9000},
+    {"rgb": []}, {"rgb": [1, 2]}, {"rgb": [0, 0, 999]},
+    {"rgb": [255, 0, 0], "temperature": 3000},
+    {"on": False, "brightness": 50},
+    {"brightness": 50, "temperature": 9},
+])
+def test_invalid_settings_change_nothing(change, settings):
     bridge = FakeBridge()
-    for result in (hue_lib.set_color_preset_impl(1, "cozy", bridge, bridge.get_light()),
-                   hue_lib.set_group_color_preset_impl(5, "cozy", bridge)):
-        assert result.startswith("Error")
-        assert "relax" in result and "purple" in result
+    assert change(bridge, **settings).startswith("Error")
+    assert bridge.writes == []
+
+
+@both_setters
+@pytest.mark.parametrize("settings", [{"brightness": 0}, {"rgb": [0, 0, 0]}])
+def test_settings_that_mean_dark_point_to_turning_it_off(change, settings):
+    # The bridge would leave the light on: 0 is its dimmest level, and black has no color.
+    bridge = FakeBridge()
+    result = change(bridge, **settings)
+    assert result.startswith("Error") and "on=false" in result
+    assert bridge.writes == []
+
+
+def test_unknown_targets_are_rejected():
+    bridge = FakeBridge()
+    assert "not found" in set_light(bridge, 99, on=True)
+    assert "not found" in set_group(bridge, 99, on=True)
+    assert "not found" in hue_lib.alert_light_impl(bridge, bridge.get_light(), 99)
+    assert "not found" in hue_lib.set_scene_impl(bridge, 99, "Relax")
+    assert bridge.writes == []
+
+
+@pytest.mark.parametrize("missing, settings", [("xy", {"rgb": [255, 0, 0]}), ("ct", {"temperature": 3000})])
+def test_setting_the_light_lacks_is_rejected(missing, settings):
+    bridge = FakeBridge()
+    del bridge.lights["1"]["state"][missing]
+    result = set_light(bridge, **settings)
+    assert result.startswith("Error") and "does not support" in result
+    assert bridge.writes == []
+
+
+SETTINGS = [{"brightness": 50}, {"rgb": [255, 0, 0]}, {"temperature": 3000}]
+
+
+@pytest.mark.parametrize("settings", SETTINGS)
+def test_light_change_works_if_switched_off_since_last_read(settings):
+    bridge = FakeBridge()
+    info = bridge.get_light()
+    bridge.lights["1"]["state"]["on"] = False
+    assert "Error" not in hue_lib.set_light_impl(bridge, info, 1, **settings)
+    assert states(bridge)[0]["on"] is True
+
+
+@pytest.mark.parametrize("settings", SETTINGS)
+def test_group_change_leaves_off_members_off(settings):
+    bridge = FakeBridge(on=(True, False))
+    assert "Error" not in set_group(bridge, **settings)
+    assert [s["on"] for s in states(bridge)] == [True, False]
+
+
+@pytest.mark.parametrize("before, settings", [
+    *[((True, False), {**s, "on": True}) for s in SETTINGS],
+    *[((False, False), s) for s in SETTINGS],
+])
+def test_group_change_turns_everything_on_if_asked_or_if_all_off(before, settings):
+    bridge = FakeBridge(on=before)
+    assert "Error" not in set_group(bridge, **settings)
+    assert [s["on"] for s in states(bridge)] == [True, True]
+
+
+def test_group_zero_is_every_light():
+    bridge = FakeBridge()
+    assert "Error" not in set_group(bridge, 0, brightness=10)
+    assert [s["bri"] for s in states(bridge)] == [25, 25]
 
 
 # --- Honest results ---
 
-LIGHT_WRITES = {
-    "on": lambda b, i: hue_lib.turn_on_light_impl(1, b, i),
-    "off": lambda b, i: hue_lib.turn_off_light_impl(1, b, i),
-    "brightness": lambda b, i: hue_lib.set_brightness_impl(1, 50, b, i),
-    "rgb": lambda b, i: hue_lib.set_color_rgb_impl(1, 255, 0, 0, b, i),
-    "temperature": lambda b, i: hue_lib.set_color_temperature_impl(1, 3000, b, i),
-    "preset": lambda b, i: hue_lib.set_color_preset_impl(1, "red", b, i),
-    "alert": lambda b, i: hue_lib.alert_light_impl(1, b, i),
+WRITES = {
+    "light": lambda b: set_light(b, brightness=50),
+    "group": lambda b: set_group(b, brightness=50),
+    "scene": lambda b: hue_lib.set_scene_impl(b, 5, "Relax"),
+    "alert": lambda b: hue_lib.alert_light_impl(b, b.get_light(), 1),
+    "create": lambda b: hue_lib.create_group_impl(b, b.get_light(), "Desk", [1]),
 }
-GROUP_WRITES = {
-    "group on": lambda b, i: hue_lib.turn_on_group_impl(5, b),
-    "group off": lambda b, i: hue_lib.turn_off_group_impl(5, b),
-    "group brightness": lambda b, i: hue_lib.set_group_brightness_impl(5, 50, b),
-    "group rgb": lambda b, i: hue_lib.set_group_color_rgb_impl(5, 255, 0, 0, b),
-    "group temperature": lambda b, i: hue_lib.set_group_color_temperature_impl(5, 3000, b),
-    "group preset": lambda b, i: hue_lib.set_group_color_preset_impl(5, "red", b),
-    "scene": lambda b, i: hue_lib.set_scene_impl(5, "abc", b),
-    "quick scene": lambda b, i: hue_lib.quick_scene_impl("x", b, i, brightness=50, group_id=5),
-}
+every_write = pytest.mark.parametrize("write", WRITES.values(), ids=WRITES)
 
 
-@pytest.mark.parametrize("write", [*LIGHT_WRITES.values(), *GROUP_WRITES.values()],
-                         ids=[*LIGHT_WRITES, *GROUP_WRITES])
+@every_write
+def test_successful_write_is_not_an_error(write):
+    assert "Error" not in write(FakeBridge())
+
+
+@every_write
 def test_rejected_write_is_reported_as_an_error(write, monkeypatch):
     bridge = FakeBridge()
-    info = bridge.get_light()
-    monkeypatch.setattr(bridge, "_apply", lambda *a: {"error": {"description": "bridge said no"}})
-    result = write(bridge, info)
+    rejection = {"error": {"description": "bridge said no"}}
+    monkeypatch.setattr(bridge, "_apply", lambda *a: rejection)
+    monkeypatch.setattr(bridge, "create_group", lambda *a: [rejection])
+    result = write(bridge)
     assert result.startswith("Error") and "bridge said no" in result
 
 
-@pytest.mark.parametrize("write", [*LIGHT_WRITES.values(), *GROUP_WRITES.values()],
-                         ids=[*LIGHT_WRITES, *GROUP_WRITES])
+@every_write
 def test_unreachable_bridge_is_reported_as_an_error(write):
     bridge = FakeBridge()
-    info = bridge.get_light()
     bridge.offline = True
-    result = write(bridge, info)
+    result = write(bridge)
     assert result.startswith("Error") and "No route to host" in result
 
 
-# --- Turning lights on when needed ---
+# --- Reading: values come back in the units they are set in ---
 
-@pytest.mark.parametrize("name", ["brightness", "rgb", "temperature", "preset"])
-def test_light_change_works_if_switched_off_since_last_read(name):
-    bridge = FakeBridge(on=(True, True))
-    info = bridge.get_light()
-    bridge.lights["1"]["state"]["on"] = False
-    assert "Error" not in LIGHT_WRITES[name](bridge, info)
-    assert states(bridge)[0]["on"] is True
-
-
-GROUP_CHANGES = ["group brightness", "group rgb", "group temperature", "group preset"]
-
-
-@pytest.mark.parametrize("name", GROUP_CHANGES)
-def test_group_change_leaves_off_members_off(name):
-    bridge = FakeBridge(on=(True, False))
-    assert "Error" not in GROUP_WRITES[name](bridge, bridge.get_light())
-    assert [s["on"] for s in states(bridge)] == [True, False]
-
-
-@pytest.mark.parametrize("name", GROUP_CHANGES)
-def test_group_change_turns_on_a_fully_off_group(name):
-    bridge = FakeBridge(on=(False, False))
-    assert "Error" not in GROUP_WRITES[name](bridge, bridge.get_light())
-    assert [s["on"] for s in states(bridge)] == [True, True]
-
-
-# --- Brightness is a percentage; the bridge's own scale is 1-254 ---
-
-BRIGHTNESS_WRITES = {
-    "light": lambda b, pct: hue_lib.set_brightness_impl(1, pct, b, b.get_light()),
-    "group": lambda b, pct: hue_lib.set_group_brightness_impl(5, pct, b),
-    "quick scene": lambda b, pct: hue_lib.quick_scene_impl("x", b, {}, brightness=pct, group_id=5),
-}
-brightness_writes = pytest.mark.parametrize("write", BRIGHTNESS_WRITES.values(), ids=BRIGHTNESS_WRITES)
-
-
-@brightness_writes
-@pytest.mark.parametrize("percent, bri", [(1, 3), (50, 127), (100, 254)])
-def test_brightness_is_set_as_a_percentage(write, percent, bri):
-    bridge = FakeBridge()
-    assert f"{percent}%" in write(bridge, percent)
-    assert states(bridge)[0]["bri"] == bri
-
-
-@brightness_writes
-@pytest.mark.parametrize("percent", [-1, 101, 254])
-def test_brightness_outside_the_percentage_range_is_rejected(write, percent):
-    bridge = FakeBridge()
-    result = write(bridge, percent)
-    assert result.startswith("Error") and "1-100%" in result
-    assert bridge.writes == []
-
-
-@brightness_writes
-def test_zero_brightness_is_rejected_because_it_would_leave_the_light_on(write):
-    bridge = FakeBridge()
-    result = write(bridge, 0)
-    assert result.startswith("Error") and "off" in result
-    assert bridge.writes == []
-
-
-def brightness_reads(bridge):
-    info = bridge.get_light()
-    return [hue_lib.get_all_lights_impl(info)["1"]["brightness"],
-            hue_lib.get_light_impl(1, info)["state"]["brightness"],
-            hue_lib.get_group_impl(5, bridge)["action"]["brightness"]]
-
-
-def test_every_percentage_reads_back_as_it_was_set():
-    bridge = FakeBridge()
-    for percent in range(1, 101):
-        hue_lib.set_brightness_impl(1, percent, bridge, bridge.get_light())
-        assert brightness_reads(bridge) == [percent] * 3
-
-
-def test_dimmest_level_reads_as_one_percent_not_zero():
-    bridge = FakeBridge()
-    bridge.lights["1"]["state"]["bri"] = 1
-    assert brightness_reads(bridge) == [1, 1, 1]
-
-
-def test_raw_bridge_brightness_is_never_shown():
-    bridge = FakeBridge()
-    for result in (hue_lib.get_light_impl(1, bridge.get_light()), hue_lib.get_group_impl(5, bridge)):
-        assert "'bri'" not in str(result)
-
-
-def test_reading_a_light_leaves_the_cache_alone():
-    info = FakeBridge().get_light()
-    assert hue_lib.get_light_impl(1, info) == hue_lib.get_light_impl(1, info)
-    assert info == FakeBridge().get_light()
-
-
-def test_lights_and_groups_without_brightness_are_readable():
-    bridge = FakeBridge()
-    del bridge.lights["1"]["state"]["bri"]  # Such as a smart plug
-    info = bridge.get_light()
-    assert hue_lib.get_all_lights_impl(info)["1"]["brightness"] is None
-    assert "brightness" not in hue_lib.get_light_impl(1, info)["state"]
-    assert "brightness" not in hue_lib.get_group_impl(5, bridge)["action"]
-
-
-# --- Groups and scenes ---
-
-def test_quick_scene_defaults_to_all_lights():
-    bridge = FakeBridge()
-    result = hue_lib.quick_scene_impl("Dim", bridge, bridge.get_light(), brightness=10)
-    assert "Error" not in result
-    assert [s["bri"] for s in states(bridge)] == [25, 25]
-
-
-def test_group_zero_can_be_read_and_unknown_groups_cannot():
-    bridge = FakeBridge()
-    assert hue_lib.get_group_impl(0, bridge)["name"] == "Group 0"
-    assert hue_lib.get_group_impl(99, bridge).startswith("Error")
-
-
-@pytest.mark.parametrize("kwargs", [
-    {"brightness": 101}, {"rgb": [1, 2]}, {"rgb": [0, 0, 999]}, {"temp": 9}, {"temp": 0},
-    {"rgb": [255, 0, 0], "temp": 3000},
+@pytest.mark.parametrize("setting, values", [
+    ("brightness", range(1, 101)),
+    ("temperature", range(2000, 6501, 50)),
 ])
-def test_invalid_quick_scene_changes_nothing(kwargs):
-    bridge = FakeBridge(on=(False, False))
-    result = hue_lib.quick_scene_impl("x", bridge, bridge.get_light(), group_id=5, **kwargs)
-    assert result.startswith("Error")
-    assert bridge.writes == []
-
-
-def test_black_is_rejected_because_it_has_no_color():
+def test_values_read_back_as_they_were_set(setting, values):
     bridge = FakeBridge()
-    for result in (hue_lib.set_color_rgb_impl(1, 0, 0, 0, bridge, bridge.get_light()),
-                   hue_lib.set_group_color_rgb_impl(5, 0, 0, 0, bridge),
-                   hue_lib.quick_scene_impl("x", bridge, {}, rgb=[0, 0, 0], group_id=5)):
-        assert result.startswith("Error")
+    for value in values:
+        set_light(bridge, **{setting: value})
+        assert read_light(bridge)[setting] == value
+
+
+@pytest.mark.parametrize("rgb", [
+    [255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [255, 147, 41], [90, 20, 255]])
+def test_color_reads_back_as_it_was_set(rgb):
+    bridge = FakeBridge()
+    set_light(bridge, rgb=rgb)
+    assert read_light(bridge)["rgb"] == pytest.approx(rgb, abs=2)
+
+
+def test_only_the_active_color_setting_is_shown():
+    bridge = FakeBridge()
+    set_light(bridge, temperature=2700)
+    assert "rgb" not in read_light(bridge)
+    set_light(bridge, rgb=[255, 0, 0])
+    assert "temperature" not in read_light(bridge)
+
+
+def test_values_at_the_ends_of_the_bridge_scale_stay_settable():
+    bridge = FakeBridge()
+    bridge.lights["1"]["state"].update(bri=1, ct=153, colormode="ct")
+    light = read_light(bridge)
+    assert (light["brightness"], light["temperature"]) == (1, 6500)
+
+
+def test_reading_shows_what_differs_from_normal_and_leaves_out_the_rest():
+    bridge = FakeBridge()
+    assert not {"reachable", "effect", "supported_effects", "swversion"} & read_light(bridge).keys()
+    bridge.lights["1"]["state"]["reachable"] = False
+    assert read_light(bridge)["reachable"] is False
+
+
+def test_a_light_that_only_switches_is_readable():
+    bridge = FakeBridge()
+    bridge.lights["1"] = {"name": "Plug", "type": "On/Off plug-in unit", "state": {"on": True}}
+    assert read_light(bridge) == {"name": "Plug", "type": "On/Off plug-in unit", "on": True}
+
+
+def test_groups_are_listed_with_light_ids_that_can_be_passed_back():
+    bridge = FakeBridge()
+    groups = hue_lib.get_lights_impl(bridge, bridge.get_light())["groups"]
+    assert groups == {"5": {"name": "Room", "type": "Room", "lights": [1, 2]}}
+
+
+# --- Scenes ---
+
+def test_scenes_are_listed_by_group_without_the_ones_apps_made_for_themselves():
+    assert hue_lib.get_scenes_impl(FakeBridge()) == {
+        "5": {"name": "Room", "scenes": ["Relax", "Arctic aurora"]},
+        "0": {"name": "All lights", "scenes": ["Everywhere"]},
+    }
+
+
+@pytest.mark.parametrize("group_id, name, scene_id", [
+    (5, "Relax", "abc"), (5, "arctic AURORA", "def"), (0, "Everywhere", "ghi")])
+def test_scene_is_applied_by_name(group_id, name, scene_id):
+    bridge = FakeBridge()
+    assert "Error" not in hue_lib.set_scene_impl(bridge, group_id, name)
+    assert bridge.writes == [{"scene": scene_id}]
+
+
+def test_unknown_scene_names_the_valid_ones():
+    bridge = FakeBridge()
+    result = hue_lib.set_scene_impl(bridge, 5, "Cozy")
+    assert result.startswith("Error")
+    assert "Relax" in result and "Arctic aurora" in result
+    assert "HueEssentialsEffect" not in result
     assert bridge.writes == []
 
 
-def test_scenes_omit_the_owning_app_id():
-    assert "some-app-id" not in str(hue_lib.get_all_scenes_impl(FakeBridge()))
+def test_scene_for_a_group_without_any_says_so():
+    bridge = FakeBridge()
+    bridge.scenes = {}
+    assert "no scenes" in hue_lib.set_scene_impl(bridge, 5, "Relax")
 
 
 # --- What the servers expose ---
+
+TOOLS = {"get_lights", "set_light", "set_group", "get_scenes", "set_scene", "create_group", "alert_light"}
+
 
 @pytest.fixture
 def bridge(monkeypatch):
@@ -302,8 +350,56 @@ def bridge(monkeypatch):
     return fake
 
 
-def switch_off_elsewhere(bridge):
-    bridge.lights["1"]["state"]["on"] = False
+@pytest.fixture
+def api(bridge):
+    from starlette.testclient import TestClient
+
+    import hue_api
+    with TestClient(hue_api.app, raise_server_exceptions=False) as client:
+        yield client
+
+
+async def call_mcp(*calls):
+    """Call the tools in order over one MCP session and return each one's text."""
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    import hue_server
+    async with create_connected_server_and_client_session(hue_server.mcp._mcp_server) as client:
+        results = [await client.call_tool(name, args) for name, args in calls]
+    assert not any(r.isError for r in results), results
+    return [r.content[0].text for r in results]
+
+
+async def test_every_mcp_tool_works(bridge):
+    before, *writes, scenes, after = await call_mcp(
+        ("get_lights", {}),
+        ("set_light", {"light_id": 1, "brightness": 40, "rgb": [255, 0, 0]}),
+        ("set_group", {"group_id": 5, "temperature": 2700}),
+        ("set_scene", {"group_id": 5, "scene": "Relax"}),
+        ("alert_light", {"light_id": 1}),
+        ("create_group", {"name": "Desk", "light_ids": [1]}),
+        ("get_scenes", {}),
+        ("get_lights", {}),
+    )
+    assert not any("Error" in text for text in writes), writes
+    assert json.loads(scenes)["5"]["scenes"] == ["Relax", "Arctic aurora"]
+    assert json.loads(before)["lights"]["1"]["brightness"] == 39
+    assert json.loads(after)["lights"]["1"]["brightness"] == 40
+
+
+def test_every_openapi_endpoint_works(bridge, api):
+    for path, body in [
+        ("/lights/1", {"brightness": 40, "rgb": [255, 0, 0]}),
+        ("/groups/5", {"temperature": 2700}),
+        ("/groups/5/scene", {"scene": "Relax"}),
+        ("/lights/1/alert", None),
+        ("/groups", {"name": "Desk", "light_ids": [1]}),
+    ]:
+        response = api.post(path, json=body)
+        assert response.status_code == 200, (path, response.text)
+        assert "Error" not in response.text, path
+    assert api.get("/scenes").json()["5"]["scenes"] == ["Relax", "Arctic aurora"]
+    assert api.get("/lights").json()["lights"]["1"]["brightness"] == 40
 
 
 async def test_mcp_reads_are_live(bridge):
@@ -311,49 +407,38 @@ async def test_mcp_reads_are_live(bridge):
 
     import hue_server
     async with create_connected_server_and_client_session(hue_server.mcp._mcp_server) as client:
-        switch_off_elsewhere(bridge)
-        for tool, args in [("get_all_lights", {}), ("get_light", {"light_id": 1}),
-                           ("find_light_by_name", {"name": "Lamp 1"})]:
-            text = (await client.call_tool(tool, args)).content[0].text
-            assert '"on": false' in text, tool
+        bridge.lights["1"]["state"]["on"] = False
+        text = (await client.call_tool("get_lights", {})).content[0].text
+    assert json.loads(text)["lights"]["1"]["on"] is False
 
 
-def test_openapi_reads_are_live(bridge):
-    from starlette.testclient import TestClient
-
-    import hue_api
-    with TestClient(hue_api.app) as client:
-        switch_off_elsewhere(bridge)
-        assert client.get("/lights").json()["1"]["on"] is False
-        assert client.get("/lights/1").json()["state"]["on"] is False
-        assert client.get("/lights/search/Lamp 1").json()["1"]["on"] is False
+def test_openapi_reads_are_live(bridge, api):
+    bridge.lights["1"]["state"]["on"] = False
+    assert api.get("/lights").json()["lights"]["1"]["on"] is False
 
 
-async def test_preset_tools_tell_the_model_every_preset_name():
-    import hue_api
-    import hue_server
-    descriptions = {t.name: t.description for t in await hue_server.mcp.list_tools()}
-    paths = hue_api.app.openapi()["paths"]
-    for text in (descriptions["set_color_preset"], descriptions["set_group_color_preset"],
-                 paths["/lights/{light_id}/preset"]["post"]["description"],
-                 paths["/groups/{group_id}/preset"]["post"]["description"]):
-        assert set(hue_lib.COLOR_PRESETS) <= set(re.findall(r"\w+", text))
+async def test_mcp_results_carry_no_padding_and_keep_names_readable(bridge):
+    bridge.lights["1"]["name"] = "Küche 💡"
+    text, = await call_mcp(("get_lights", {}))
+    assert "\n" not in text and '": ' not in text
+    assert "Küche 💡" in text
 
 
-async def test_brightness_tools_say_it_is_a_percentage():
+async def test_both_servers_offer_the_same_tools_with_the_same_descriptions():
     import hue_api
     import hue_server
+    mcp_tools = {t.name: t.description for t in await hue_server.mcp.list_tools()}
+    operations = [op for path in hue_api.app.openapi()["paths"].values() for op in path.values()]
+    api_tools = {op["operationId"]: op["description"] for op in operations}
+    assert mcp_tools.keys() == TOOLS
+    assert mcp_tools == api_tools
+
+
+async def test_setters_describe_the_units_they_take():
+    import hue_server
     descriptions = {t.name: t.description for t in await hue_server.mcp.list_tools()}
-    paths = hue_api.app.openapi()["paths"]
-    for text in (*(descriptions[t] for t in ("get_all_lights", "get_light", "get_group")),
-                 *(paths[p]["get"].get("description", "")
-                   for p in ("/lights", "/lights/{light_id}", "/groups/{group_id}"))):
-        assert "percent" in text
-    for text in (*(descriptions[t] for t in ("set_brightness", "set_group_brightness", "quick_scene")),
-                 *(paths[p]["post"].get("description", "")
-                   for p in ("/lights/{light_id}/brightness", "/groups/{group_id}/brightness",
-                             "/groups/{group_id}/quick_scene"))):
-        assert "1-100%" in text
+    for name in ("set_light", "set_group"):
+        assert re.search(r"1-100.*2000.*6500.*0-255", descriptions[name], re.DOTALL), name
 
 
 async def test_prompts_only_reference_things_that_exist():
@@ -361,6 +446,7 @@ async def test_prompts_only_reference_things_that_exist():
     for prompt in await hue_server.mcp.list_prompts():
         text = (await hue_server.mcp.get_prompt(prompt.name)).messages[0].content.text
         assert "hue://" not in text
+        assert set(re.findall(r"\b\w+_\w+\b", text)) <= TOOLS
 
 
 def test_phue_does_not_log_the_bridge_key():
@@ -368,15 +454,10 @@ def test_phue_does_not_log_the_bridge_key():
     assert logging.getLogger("phue").level >= logging.WARNING
 
 
-def test_openapi_read_explains_an_unreachable_bridge(bridge, monkeypatch):
-    from starlette.testclient import TestClient
-
-    import hue_api
-
+def test_openapi_read_explains_an_unreachable_bridge(bridge, api, monkeypatch):
     def offline(*args):
         raise OSError("No route to host")
-    with TestClient(hue_api.app, raise_server_exceptions=False) as client:
-        monkeypatch.setattr(bridge, "get_light", offline)
-        response = client.get("/lights")
+    monkeypatch.setattr(bridge, "get_light", offline)
+    response = api.get("/lights")
     assert response.status_code == 503
     assert "Hue bridge unavailable" in response.json()["detail"]

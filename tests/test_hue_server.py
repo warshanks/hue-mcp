@@ -63,49 +63,6 @@ def test_rgb_to_xy_white():
     assert 0.2 <= result[1] <= 0.4
 
 
-def test_validate_light_id():
-    """Test light ID validation."""
-    from hue_lib import validate_light_id
-    
-    light_info = {
-        "1": {"name": "Light 1"},
-        "2": {"name": "Light 2"},
-    }
-    
-    assert validate_light_id(1, light_info) is True
-    assert validate_light_id(2, light_info) is True
-    assert validate_light_id(3, light_info) is False
-    assert validate_light_id(999, light_info) is False
-
-
-def test_format_light_info():
-    """Test light information formatting."""
-    from hue_lib import format_light_info
-    
-    light_info = {
-        "1": {
-            "name": "Living Room",
-            "type": "Extended color light",
-            "state": {
-                "on": True,
-                "bri": 254,
-                "colormode": "xy",
-                "reachable": True,
-            },
-            "modelid": "LCT015",
-            "manufacturername": "Signify",
-        }
-    }
-    
-    result = format_light_info(light_info)
-    
-    assert "1" in result
-    assert result["1"]["name"] == "Living Room"
-    assert result["1"]["on"] is True
-    assert result["1"]["brightness"] == 100
-    assert result["1"]["reachable"] is True
-
-
 # Integration tests would require a mock Hue bridge
 # or actual hardware, which we'll skip for now
 

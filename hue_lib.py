@@ -87,9 +87,30 @@ def rgb_to_xy(r: int, g: int, b: int) -> list[float]:
         return [0.0, 0.0]
     return [X / sum_XYZ, Y / sum_XYZ]
 
+def xy_to_rgb(xy: list[float]) -> list[int]:
+    """Convert back from XY, at full intensity because brightness is separate."""
+    x, y = xy
+    if y == 0:
+        return [0, 0, 0]
+    X, Z = x / y, (1 - x - y) / y
+    # The inverse of the matrix in rgb_to_xy, with Y = 1.
+    linear = [max(0.0, c) for c in (
+        X * 1.611757 - 0.202805 - Z * 0.302298,
+        -X * 0.509057 + 1.411914 + Z * 0.066070,
+        X * 0.026086 - 0.072353 + Z * 0.962086,
+    )]
+    scaled = [c / max(linear) for c in linear]
+    return [round(255 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055))
+            for c in scaled]
+
 def kelvin_to_mired(kelvin: int) -> int:
     """Convert to mireds, the unit the v1 API's "ct" field takes."""
     return round(1_000_000 / kelvin)
+
+def mired_to_kelvin(mired: int) -> int:
+    # Mireds are up to 42K apart, so finer steps than 50K would be false precision.
+    # The bridge's coolest value, 153, is just past the 6500K that the setters accept.
+    return min(6500, round(1_000_000 / mired / 50) * 50)
 
 def percent_to_bri(percent: int) -> int:
     """Convert to the 1-254 scale the v1 API's "bri" field takes."""
@@ -99,37 +120,23 @@ def bri_to_percent(bri: int) -> int:
     # The dimmest level rounds to 0%, which would read as off.
     return max(1, round(bri * 100 / 254))
 
-def with_brightness_percent(state: dict[str, Any]) -> dict[str, Any]:
-    """Copy a raw v1 state, replacing "bri" with "brightness" as a percentage."""
-    state = dict(state)
+def summarize_light(light: dict[str, Any]) -> dict[str, Any]:
+    """Pick out what matters for controlling a light, in the units the setters take."""
+    state = light["state"]
+    summary = {"name": light["name"], "type": light["type"], "on": state["on"]}
     if "bri" in state:
-        state["brightness"] = bri_to_percent(state.pop("bri"))
-    return state
-
-def validate_light_id(light_id: int | str, light_info: dict[str, Any]) -> bool:
-    return str(light_id) in light_info
-
-def validate_group_id(group_id: int | str, bridge: Bridge) -> bool:
-    # Group 0 is the bridge's built-in "all lights" group, which it leaves out of the list.
-    return str(group_id) == "0" or str(group_id) in bridge.get_group()
-
-def format_light_info(light_info: dict[str, Any]) -> dict[str, Any]:
-    result = {}
-    for light_id, light in light_info.items():
-        state = with_brightness_percent(light["state"])
-        result[light_id] = {
-            "name": light["name"],
-            "on": state["on"],
-            "reachable": state.get("reachable", True),
-            "brightness": state.get("brightness"),
-            "color_mode": state.get("colormode"),
-            "effect": state.get("effect"),
-            "supported_effects": light.get("supported_effects", []),
-            "type": light["type"],
-            "model": light.get("modelid"),
-            "manufacturer": light.get("manufacturername"),
-        }
-    return result
+        summary["brightness"] = bri_to_percent(state["bri"])
+    if state.get("colormode") == "ct":
+        summary["temperature"] = mired_to_kelvin(state["ct"])
+    elif "colormode" in state and "xy" in state:
+        summary["rgb"] = xy_to_rgb(state["xy"])
+    if state.get("effect", "none") != "none":
+        summary["effect"] = state["effect"]
+    if light.get("supported_effects"):
+        summary["supported_effects"] = light["supported_effects"]
+    if not state.get("reachable", True):
+        summary["reachable"] = False
+    return summary
 
 # --- Effects ---
 #
@@ -216,40 +223,54 @@ def set_v2_effect(bridge: Bridge, lid: str, effect: str) -> None:
         body["on"] = {"on": True}
     clip_v2_request(bridge, "PUT", f"resource/light/{light['id']}", body)
 
+def apply_effect(bridge: Bridge, light_id: int, effect: str, supported: list[str]) -> None:
+    """Start an effect or stop the running one with 'none'."""
+    has_v2 = any(e != "colorloop" for e in supported)
+    # Each API is blind to the other's effects, so stop the other one's explicitly.
+    if effect == "colorloop":
+        if has_v2:
+            set_v2_effect(bridge, str(light_id), "no_effect")
+        check_v1_response(bridge.set_light(light_id, {"on": True, "effect": "colorloop"}))
+    else:
+        if "colorloop" in supported and bridge.get_light(light_id, "effect") == "colorloop":
+            check_v1_response(bridge.set_light(light_id, {"effect": "none"}))
+        if has_v2:
+            set_v2_effect(bridge, str(light_id), "no_effect" if effect == "none" else effect)
+
 # --- Write helpers ---
 
-COLOR_PRESETS: dict[str, dict[str, Any]] = {
-    "warm": {"ct": kelvin_to_mired(2500)},
-    "cool": {"ct": kelvin_to_mired(4500)},
-    "daylight": {"ct": kelvin_to_mired(6500)},
-    "concentration": {"ct": kelvin_to_mired(4600), "bri": 254},
-    "relax": {"ct": kelvin_to_mired(2700), "bri": 144},
-    "reading": {"ct": kelvin_to_mired(3200), "bri": 219},
-    "energize": {"ct": kelvin_to_mired(6000), "bri": 254},
-    "red": {"xy": rgb_to_xy(255, 0, 0)},
-    "green": {"xy": rgb_to_xy(0, 255, 0)},
-    "blue": {"xy": rgb_to_xy(0, 0, 255)},
-    "purple": {"xy": rgb_to_xy(128, 0, 128)},
-    "orange": {"xy": rgb_to_xy(255, 165, 0)},
-}
-
-def brightness_error(brightness: int) -> str | None:
-    if 1 <= brightness <= 100: return None
-    return "Error: Brightness must be 1-100%. To go dark, turn the light or group off instead."
-
-def temperature_error(temp: int) -> str | None:
-    return None if 2000 <= temp <= 6500 else "Error: Temperature must be 2000K-6500K."
-
-def rgb_error(rgb: list[int]) -> str | None:
-    if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
-        return "Error: RGB must be three values, each 0-255."
-    if not any(rgb):
-        return "Error: RGB(0, 0, 0) is not a color a light can show. Turn the light off instead."
-    return None
-
-def preset_error(preset: str) -> str | None:
-    if preset in COLOR_PRESETS: return None
-    return f"Error: Unknown preset '{preset}'. Available: {', '.join(COLOR_PRESETS)}."
+def requested_state(on: bool | None, brightness: int | None, temperature: int | None,
+                    rgb: list[int] | None) -> tuple[dict[str, Any], list[str]]:
+    """Validate the settings, returning them as a v1 state and as text for the result."""
+    state: dict[str, Any] = {}
+    changes = []
+    if on is not None:
+        state["on"] = on
+        changes.append("on" if on else "off")
+    if brightness is not None:
+        if brightness == 0:
+            raise ValueError("Brightness 0 would leave it on at its dimmest. Use on=false instead.")
+        if not 1 <= brightness <= 100:
+            raise ValueError("Brightness must be 1-100 percent.")
+        state["bri"] = percent_to_bri(brightness)
+        changes.append(f"brightness {brightness}%")
+    if temperature is not None:
+        if not 2000 <= temperature <= 6500:
+            raise ValueError("Temperature must be 2000-6500 kelvin.")
+        state["ct"] = kelvin_to_mired(temperature)
+        changes.append(f"temperature {temperature}K")
+    if rgb is not None:
+        if temperature is not None:
+            raise ValueError("Give either rgb or temperature, not both.")
+        if len(rgb) != 3 or not all(0 <= c <= 255 for c in rgb):
+            raise ValueError("RGB must be three values, each 0-255.")
+        if not any(rgb):
+            raise ValueError("Black is not a color a light can show. Use on=false instead.")
+        state["xy"] = rgb_to_xy(*rgb)
+        changes.append(f"rgb {rgb}")
+    if on is False and len(state) > 1:
+        raise ValueError("Other settings can't be combined with on=false.")
+    return state, changes
 
 def check_v1_response(responses: list[list[dict[str, Any]]]) -> None:
     """Raise if the bridge rejected any part of a v1 write; phue only logs that."""
@@ -258,38 +279,16 @@ def check_v1_response(responses: list[list[dict[str, Any]]]) -> None:
     if errors:
         raise RuntimeError("; ".join(errors))
 
-def reports_bridge_errors(func: Callable[..., str]) -> Callable[..., str]:
-    """Turn bridge failures into the "Error: ..." strings that the tools return."""
+def reports_errors(func: Callable[..., Any]) -> Callable[..., Any]:
+    """Turn invalid requests and bridge failures into the "Error: ..." strings that the tools return."""
     @functools.wraps(func)
-    def wrapper(*args: Any, **kwargs: Any) -> str:
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return func(*args, **kwargs)
-        except (RuntimeError, OSError, http.client.HTTPException, PhueException) as e:
+        except (ValueError, RuntimeError, OSError, http.client.HTTPException, PhueException) as e:
             logger.error(f"{func.__name__} failed: {e}")
             return f"Error: {e}"
     return wrapper
-
-@reports_bridge_errors
-def _change_light(light_id: int, state: dict[str, Any], done: str, bridge: Bridge, info: dict) -> str:
-    """Apply a v1 state to a light in one request, so "on" and the rest can't be split."""
-    lid = str(light_id)
-    if not validate_light_id(lid, info): return f"Error: Light {lid} not found."
-    if "xy" in state and "xy" not in info[lid]["state"]:
-        return f"Error: Light {lid} does not support color."
-    if "ct" in state and "ct" not in info[lid]["state"]:
-        return f"Error: Light {lid} does not support color temperature."
-    check_v1_response(bridge.set_light(int(lid), state))
-    return f"Light {lid} ({info[lid]['name']}) {done}."
-
-@reports_bridge_errors
-def _change_group(group_id: int, state: dict[str, Any], done: str, bridge: Bridge) -> str:
-    """Apply a v1 state to a group, turning it on only if every light in it is off."""
-    if not validate_group_id(group_id, bridge): return f"Error: Group {group_id} not found."
-    group = bridge.get_group(int(group_id))
-    if "on" not in state and not group["state"]["any_on"]:
-        state = {"on": True, **state}
-    check_v1_response(bridge.set_group(int(group_id), state))
-    return f"Group {group_id} ({group['name']}) {done}."
 
 # --- Core Logic ---
 
@@ -417,185 +416,136 @@ async def connect_to_bridge() -> HueContext:
         raise
     return HueContext(bridge=bridge, light_info=info)
 
-# --- Logic Implementation Functions ---
+# --- Tools ---
+#
+# Both servers expose these, using the docstrings as the descriptions the model sees.
 
-def get_all_lights_impl(info: dict) -> dict:
-    return format_light_info(info)
+def find_light(info: dict, light_id: int) -> dict[str, Any]:
+    if str(light_id) not in info:
+        raise ValueError(f"Light {light_id} not found.")
+    return info[str(light_id)]
 
-def get_light_impl(light_id: int, info: dict) -> dict | str:
-    lid = str(light_id)
-    if lid not in info:
-        return f"Error: Light with ID {light_id} not found."
-    return {**info[lid], "state": with_brightness_percent(info[lid]["state"])}
+def find_group(bridge: Bridge, group_id: int) -> dict[str, Any]:
+    # Group 0 is the bridge's built-in "all lights" group, which it leaves out of the list.
+    if group_id != 0 and str(group_id) not in bridge.get_group():
+        raise ValueError(f"Group {group_id} not found.")
+    return bridge.get_group(group_id)
 
-def get_all_groups_impl(bridge: Bridge) -> dict | str:
-    try:
-        groups = bridge.get_group()
-        formatted = {}
-        for gid, group in groups.items():
-            formatted[gid] = {
-                "name": group["name"],
-                "type": group["type"],
-                "lights": group["lights"],
-                "on": group["state"]["all_on"],
-                "any_on": group["state"]["any_on"]
-            }
-        return formatted
-    except Exception as e:
-        return f"Error: {e}"
+def get_lights_impl(bridge: Bridge, info: dict) -> dict[str, Any]:
+    """List all lights and groups (rooms, zones) with their IDs, and each light's current state.
+    Brightness is a percentage and temperature is in kelvin."""
+    return {
+        "lights": {lid: summarize_light(light) for lid, light in info.items()},
+        "groups": {gid: {"name": group["name"], "type": group["type"],
+                         "lights": [int(lid) for lid in group["lights"]]}
+                   for gid, group in bridge.get_group().items()},
+    }
 
-def get_group_impl(group_id: int, bridge: Bridge) -> dict | str:
-    try:
-        if not validate_group_id(group_id, bridge):
-            return f"Error: Group {group_id} not found."
-        group = bridge.get_group(int(group_id))
-        return {**group, "action": with_brightness_percent(group.get("action", {}))}
-    except Exception as e:
-        return f"Error: {e}"
+@reports_errors
+def set_light_impl(bridge: Bridge, info: dict, light_id: int, on: bool | None = None,
+                   brightness: int | None = None, temperature: int | None = None,
+                   rgb: list[int] | None = None, effect: str | None = None) -> str:
+    """Change one light. Pass only what should change. Setting a brightness, color or effect
+    also turns the light on.
 
-def get_all_scenes_impl(bridge: Bridge) -> dict | str:
-    try:
-        scenes = bridge.get_scene()
-        formatted = {}
-        for sid, scene in scenes.items():
-            formatted[sid] = {
-                "name": scene.get("name", "Unknown"),
-                "type": scene.get("type", "Unknown"),
-                "group": scene.get("group"),
-                "lights": scene.get("lights", []),
-            }
-        return formatted
-    except Exception as e:
-        return f"Error: {e}"
+    brightness: 1-100 percent
+    temperature: white, from 2000 (warm) to 6500 (cool) kelvin
+    rgb: a color as [red, green, blue], each 0-255, instead of temperature
+    effect: one of the light's supported_effects, or "none" to stop the running one
+    """
+    # Validate everything first so a bad value can't leave the change half applied.
+    light = find_light(info, light_id)
+    state, changes = requested_state(on, brightness, temperature, rgb)
+    if "xy" in state and "xy" not in light["state"]:
+        raise ValueError(f"Light {light_id} does not support color.")
+    if "ct" in state and "ct" not in light["state"]:
+        raise ValueError(f"Light {light_id} does not support color temperature.")
+    if effect is not None:
+        supported = light.get("supported_effects", [])
+        if not supported:
+            raise ValueError(f"Light {light_id} does not support effects.")
+        if effect not in ("none", *supported):
+            raise ValueError(f"Light {light_id} does not support effect '{effect}'. "
+                             f"Supported: {', '.join(supported)}, or none to stop.")
+        if on is False and effect != "none":
+            raise ValueError("Other settings can't be combined with on=false.")
+        changes.append(f"effect {effect}")
+    if not changes:
+        raise ValueError("Nothing to change. Pass at least one setting.")
 
-def turn_on_light_impl(light_id: int, bridge: Bridge, info: dict) -> str:
-    return _change_light(light_id, {"on": True}, "turned on", bridge, info)
+    if effect == "none":
+        apply_effect(bridge, light_id, effect, supported)
+    if state:
+        # One request, so "on" and the rest can't be split.
+        check_v1_response(bridge.set_light(light_id, {"on": True, **state}))
+    if effect not in (None, "none"):
+        apply_effect(bridge, light_id, effect, supported)
+    return f"Light {light_id} ({light['name']}): {', '.join(changes)}."
 
-def turn_off_light_impl(light_id: int, bridge: Bridge, info: dict) -> str:
-    return _change_light(light_id, {"on": False}, "turned off", bridge, info)
+@reports_errors
+def set_group_impl(bridge: Bridge, group_id: int, on: bool | None = None,
+                   brightness: int | None = None, temperature: int | None = None,
+                   rgb: list[int] | None = None) -> str:
+    """Change all lights in a group, or every light with group 0. Pass only what should change.
+    Lights that are off stay off, unless the whole group is off or on is true. Effects are set
+    per light, with set_light.
 
-def set_brightness_impl(light_id: int, brightness: int, bridge: Bridge, info: dict) -> str:
-    if error := brightness_error(brightness): return error
-    return _change_light(light_id, {"on": True, "bri": percent_to_bri(brightness)},
-                         f"brightness set to {brightness}%", bridge, info)
+    brightness: 1-100 percent
+    temperature: white, from 2000 (warm) to 6500 (cool) kelvin
+    rgb: a color as [red, green, blue], each 0-255, instead of temperature
+    """
+    state, changes = requested_state(on, brightness, temperature, rgb)
+    if not changes:
+        raise ValueError("Nothing to change. Pass at least one setting.")
+    group = find_group(bridge, group_id)
+    if on is None and not group["state"]["any_on"]:
+        state["on"] = True
+    check_v1_response(bridge.set_group(group_id, state))
+    return f"Group {group_id} ({group['name']}): {', '.join(changes)}."
 
-def set_color_rgb_impl(light_id: int, r: int, g: int, b: int, bridge: Bridge, info: dict) -> str:
-    if error := rgb_error([r, g, b]): return error
-    return _change_light(light_id, {"on": True, "xy": rgb_to_xy(r, g, b)},
-                         f"color set to RGB({r}, {g}, {b})", bridge, info)
+def scenes_by_group(bridge: Bridge) -> dict[str, dict[str, str]]:
+    """Map each group ID to its scenes, as {name: scene ID}."""
+    result: dict[str, dict[str, str]] = {}
+    for scene_id, scene in bridge.get_scene().items():
+        # Apps mark the scenes they create for their own use as recyclable. Scenes that
+        # belong to no group are applied through group 0.
+        if not scene.get("recycle"):
+            result.setdefault(scene.get("group", "0"), {})[scene["name"]] = scene_id
+    return result
 
-def set_color_temperature_impl(light_id: int, temp: int, bridge: Bridge, info: dict) -> str:
-    if error := temperature_error(temp): return error
-    return _change_light(light_id, {"on": True, "ct": kelvin_to_mired(temp)},
-                         f"color temperature set to {temp}K", bridge, info)
+@reports_errors
+def get_scenes_impl(bridge: Bridge) -> dict[str, Any] | str:
+    """List the scene names saved for each group."""
+    groups = bridge.get_group()
+    return {gid: {"name": groups[gid]["name"] if gid in groups else "All lights", "scenes": list(scenes)}
+            for gid, scenes in scenes_by_group(bridge).items()}
 
-def set_color_preset_impl(light_id: int, preset: str, bridge: Bridge, info: dict) -> str:
-    if error := preset_error(preset): return error
-    return _change_light(light_id, {"on": True, **COLOR_PRESETS[preset]},
-                         f"set to preset '{preset}'", bridge, info)
+@reports_errors
+def set_scene_impl(bridge: Bridge, group_id: int, scene: str) -> str:
+    """Apply one of a group's scenes by name."""
+    group = find_group(bridge, group_id)
+    scenes = scenes_by_group(bridge).get(str(group_id), {})
+    if not scenes:
+        raise ValueError(f"Group {group_id} has no scenes.")
+    for name, scene_id in scenes.items():
+        if name.strip().lower() == scene.strip().lower():
+            check_v1_response(bridge.set_group(group_id, {"scene": scene_id}))
+            return f"Group {group_id} ({group['name']}): scene {name}."
+    raise ValueError(f"Group {group_id} has no scene '{scene}'. Available: {', '.join(scenes)}.")
 
-def alert_light_impl(light_id: int, bridge: Bridge, info: dict) -> str:
-    return _change_light(light_id, {"alert": "select"}, "alerted", bridge, info)
+@reports_errors
+def create_group_impl(bridge: Bridge, info: dict, name: str, light_ids: list[int]) -> str:
+    """Save a new group of lights on the bridge."""
+    for light_id in light_ids:
+        find_light(info, light_id)
+    response = bridge.create_group(name, [str(light_id) for light_id in light_ids])
+    check_v1_response([response])
+    group_id = response[0]["success"]["id"].split("/")[-1]
+    return f"Group {group_id} ({name}): created."
 
-def turn_on_group_impl(group_id: int, bridge: Bridge) -> str:
-    return _change_group(group_id, {"on": True}, "turned on", bridge)
-
-def turn_off_group_impl(group_id: int, bridge: Bridge) -> str:
-    return _change_group(group_id, {"on": False}, "turned off", bridge)
-
-def set_group_brightness_impl(group_id: int, brightness: int, bridge: Bridge) -> str:
-    if error := brightness_error(brightness): return error
-    return _change_group(group_id, {"bri": percent_to_bri(brightness)},
-                         f"brightness set to {brightness}%", bridge)
-
-def set_group_color_rgb_impl(group_id: int, r: int, g: int, b: int, bridge: Bridge) -> str:
-    if error := rgb_error([r, g, b]): return error
-    return _change_group(group_id, {"xy": rgb_to_xy(r, g, b)},
-                         f"color set to RGB({r}, {g}, {b})", bridge)
-
-def set_group_color_temperature_impl(group_id: int, temp: int, bridge: Bridge) -> str:
-    if error := temperature_error(temp): return error
-    return _change_group(group_id, {"ct": kelvin_to_mired(temp)},
-                         f"color temperature set to {temp}K", bridge)
-
-def set_group_color_preset_impl(group_id: int, preset: str, bridge: Bridge) -> str:
-    if error := preset_error(preset): return error
-    return _change_group(group_id, COLOR_PRESETS[preset], f"set to preset '{preset}'", bridge)
-
-@reports_bridge_errors
-def set_scene_impl(group_id: int, scene_id: str, bridge: Bridge) -> str:
-    if not validate_group_id(group_id, bridge): return f"Error: Group {group_id} not found."
-    if scene_id not in bridge.get_scene(): return f"Error: Scene {scene_id} not found."
-    check_v1_response(bridge.set_group(int(group_id), {"scene": scene_id}))
-    return f"Scene {scene_id} applied to group {group_id}."
-
-def find_light_by_name_impl(name: str, info: dict) -> dict | str:
-    name_lower = name.lower()
-    matches = {}
-    for lid, l in info.items():
-        if name_lower in l['name'].lower():
-            matches[lid] = {
-                "id": lid,
-                "name": l['name'],
-                "type": l['type'],
-                "on": l['state']['on']
-            }
-    if not matches: return f"No lights found containing '{name}'."
-    return matches
-
-@reports_bridge_errors
-def create_group_impl(name: str, light_ids: list[int], bridge: Bridge, info: dict) -> str:
-    invalid = [l for l in light_ids if not validate_light_id(l, info)]
-    if invalid: return f"Error: Invalid lights {invalid}"
-    res = bridge.create_group(name, [str(l) for l in light_ids])
-    check_v1_response([res])
-    gid = list(res[0]['success'].values())[0].split('/')[-1]
-    return f"Group '{name}' created with ID {gid}."
-
-def quick_scene_impl(name: str, bridge: Bridge, info: dict, rgb: list[int] | None = None, temp: int | None = None, brightness: int | None = None, group_id: int = 0) -> str:
-    # Validate everything first so a bad value can't leave the scene half applied.
-    if rgb is not None and temp is not None:
-        return "Error: Give either rgb or temperature, not both."
-    state: dict[str, Any] = {"on": True}
-    changes = []
-    if brightness is not None:
-        if error := brightness_error(brightness): return error
-        state["bri"] = percent_to_bri(brightness)
-        changes.append(f"brightness {brightness}%")
-    if rgb is not None:
-        if error := rgb_error(rgb): return error
-        state["xy"] = rgb_to_xy(*rgb)
-        changes.append(f"rgb {rgb}")
-    if temp is not None:
-        if error := temperature_error(temp): return error
-        state["ct"] = kelvin_to_mired(temp)
-        changes.append(f"temp {temp}K")
-    return _change_group(group_id, state, f"set to scene '{name}' ({', '.join(changes) or 'on'})", bridge)
-
-def refresh_lights_impl(bridge: Bridge, context: HueContext) -> str:
-    context.light_info = fetch_light_info(bridge)
-    return f"Refreshed information for {len(context.light_info)} lights."
-
-@reports_bridge_errors
-def set_light_effect_impl(light_id: int, effect: str, bridge: Bridge, info: dict) -> str:
-    lid = str(light_id)
-    if not validate_light_id(lid, info): return f"Error: Light {lid} not found."
-    supported = info[lid].get("supported_effects", [])
-    if not supported: return f"Error: Light {lid} does not support effects."
-    if effect != "none" and effect not in supported:
-        return (f"Error: Light {lid} does not support effect '{effect}'. "
-                f"Supported: {', '.join(supported)}, or none to stop.")
-
-    has_v2 = any(e != "colorloop" for e in supported)
-    # Each API is blind to the other's effects, so stop the other one's explicitly.
-    if effect == "colorloop":
-        if has_v2:
-            set_v2_effect(bridge, lid, "no_effect")
-        check_v1_response(bridge.set_light(int(lid), {"on": True, "effect": "colorloop"}))
-    else:
-        if "colorloop" in supported and bridge.get_light(int(lid), "effect") == "colorloop":
-            check_v1_response(bridge.set_light(int(lid), {"effect": "none"}))
-        if has_v2:
-            set_v2_effect(bridge, lid, "no_effect" if effect == "none" else effect)
-    info[lid]["state"]["effect"] = effect
-    return f"Set {effect} on light {lid}."
+@reports_errors
+def alert_light_impl(bridge: Bridge, info: dict, light_id: int) -> str:
+    """Flash a light briefly, e.g. to show which one it is."""
+    light = find_light(info, light_id)
+    check_v1_response(bridge.set_light(light_id, {"alert": "select"}))
+    return f"Light {light_id} ({light['name']}): flashed."
